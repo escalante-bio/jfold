@@ -3,11 +3,12 @@
 
 import equinox as eqx
 import jax
+import jax.numpy as jnp
 from equinox.nn import Identity
 from jaxtyping import Array, Bool, Float
 
 from jfold.blocks.windows import LocalAttention, Windows
-from jfold.nn import Attention, LayerNorm, Linear, PairBias, scan_layers
+from jfold.nn import Attention, LayerNorm, Linear, PairBias, at_least_float32, scan_layers
 
 
 class AdaLN(eqx.Module):
@@ -115,7 +116,23 @@ class DiffusionTransformer(eqx.Module):
         return self.layers.attention.attention.windows
 
     def pair_biases(self, z: Float[Array, "... Cz"]) -> Float[Array, "layers heads ..."]:
-        return jax.vmap(lambda pair_bias: pair_bias(z))(self.pair_bias)
+        """Return every layer's `linear(norm(z))`. The layer norms all standardize `z` the
+        same way, so `z` is standardized once and each layer's scale, offset and projection
+        are folded into one weight and bias. This avoids a normalized copy of `z` per layer."""
+        p = self.pair_bias
+        if p.linear.compute_dtype is not None:
+            return jax.vmap(lambda pair_bias: pair_bias(z))(p)
+        x = jax.nn.standardize(at_least_float32(z), epsilon=p.norm.eps, algorithm="stable")
+        weight = p.linear.weight  # [layers, heads, Cz]
+        bias = jnp.zeros(weight.shape[:2], x.dtype)
+        if p.norm.bias is not None:
+            bias = bias + jnp.einsum("lhc,lc->lh", weight, p.norm.bias)
+        if p.norm.weight is not None:
+            weight = weight * p.norm.weight[:, None, :]
+        if p.linear.bias is not None:
+            bias = bias + p.linear.bias
+        out = jnp.einsum("...c,lhc->lh...", x, weight)
+        return (out + bias.reshape(*bias.shape, *[1] * (z.ndim - 1))).astype(z.dtype)
 
     def __call__(
         self,

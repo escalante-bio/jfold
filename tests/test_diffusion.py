@@ -133,3 +133,27 @@ def test_diffusion_transformer_matches_reference(case, padding):
 
     assert rel_err(out[:NUM_TOKENS], ref[0]) < 1e-5
     assert_finite((out, _input_grads(model, a_in, s_in, z_in, token_mask, NUM_TOKENS)))
+
+
+@pytest.mark.parametrize("affine", [True, False])
+@pytest.mark.parametrize("shape", [(7, 7), (3, 4, 5)], ids=["pair", "windows"])
+def test_pair_biases_match_each_layer(affine, shape):
+    """Check that the folded pair biases equal each layer's `linear(norm(z))`."""
+    from jfold.blocks.diffusion import DiffusionTransformer
+    from jfold.nn import LayerNorm, Linear, PairBias
+
+    layers, heads, c = 3, 2, 8
+    k = jax.random.split(jax.random.key(0), 5)
+    norm = LayerNorm(
+        jax.random.normal(k[0], (layers, c)) if affine else None,
+        jax.random.normal(k[1], (layers, c)) if affine else None,
+    )
+    linear = Linear(
+        jax.random.normal(k[2], (layers, heads, c)),
+        jax.random.normal(k[3], (layers, heads)) if affine else None,
+    )
+    transformer = DiffusionTransformer(pair_bias=PairBias(norm, linear), layers=None)
+    z = 3.0 * jax.random.normal(k[4], (*shape, c)) + 1.0
+    expected = jax.vmap(lambda pair_bias: pair_bias(z))(transformer.pair_bias)
+    assert transformer.pair_biases(z).shape == (layers, heads, *shape)
+    assert rel_err(transformer.pair_biases(z), expected) < 1e-5
