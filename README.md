@@ -150,7 +150,18 @@ jfold also provides them with the heads that [FastPLMs](https://github.com/Synth
 trained for them: `esmfold2_experimental_fast_base300m_confidence` and
 `esmfold2_experimental_fast_base600m_confidence`.
 
+OpenDDE v2's distance constraints are supported: pass `DistanceConstraints` to
+`jfold.featurize.views.opendde.features`. So is its masked design: an `X` in an OpenDDE
+sequence is a residue whose backbone the model designs, featurized as upstream does. Upstream
+recommends the `opendde_v2_co` weights for this.
+
 ## License
 
 The code is MIT-licensed ([LICENSE](LICENSE)). The converted weights keep their upstream
 licences, listed in the [hub repository's model card](https://huggingface.co/escalante-bio/jfold).
+
+OpenDDE v2 (`opendde_v2`, `opendde_v2_co`) is under the
+[OpenDDE-v2 Community License](src/jfold/pretrained/recipes/LICENSE-OpenDDE-v2.md), not
+Apache-2.0 like v1. Internal use is free, including commercial drug development, but running
+the model for outside parties needs a written agreement with Aureka, and drug candidates it
+materially contributed to must acknowledge it.

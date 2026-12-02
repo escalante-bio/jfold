@@ -10,7 +10,7 @@ from equinox.nn import Identity
 from jaxtyping import Array, Bool, Float, Int, PRNGKeyArray
 
 from jfold.blocks.pairformer import PairformerLayer, PairMixerLayer
-from jfold.nn import Dropout, LayerNorm, Linear, Transition, scan_layers, split_key
+from jfold.nn import Dropout, LayerNorm, Linear, Transition, scan_layers, softmax, split_key
 
 
 class PairWeightedAveraging(eqx.Module):
@@ -31,7 +31,7 @@ class PairWeightedAveraging(eqx.Module):
         m = self.norm_m(m)
         heads = lambda x: x.reshape(*x.shape[:-1], self.num_heads, -1)
         b = jnp.moveaxis(self.linear_b(self.norm_z(z)), -1, 0)  # [heads, T, T]
-        w = jax.nn.softmax(jnp.where(mask[None, None, :], b, -1e9), axis=-1)
+        w = softmax(jnp.where(mask[None, None, :], b, -1e9), axis=-1)
         o = jnp.einsum("hij,sjhc->sihc", w, heads(self.linear_v(m)))
         o = o * heads(jax.nn.sigmoid(self.linear_g(m)))
         return self.linear_o(o.reshape(*o.shape[:-2], -1))

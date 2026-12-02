@@ -1,0 +1,29 @@
+{
+  "dimer_pair": {
+    "system": "dimer",
+    "distance_constraint": {
+      "pair": [
+        {"left": [{"entity": 1, "positions": [3, 7]}], "right": [{"entity": 2}], "min_distance": 4.0, "max_distance": 12.0},
+        {"left": [{"entity": 1, "positions": [7]}], "right": [{"entity": 2, "positions": [2]}], "max_distance": 8.0}
+      ]
+    }
+  },
+  "dimer_site": {
+    "system": "dimer",
+    "distance_constraint": {
+      "pair": [
+        {"left": [{"entity": 2, "positions": [1]}], "right": [{"entity": 1, "positions": [10]}], "max_distance": 6.0}
+      ],
+      "site": [
+        {"source": [{"entity": 2}], "site": [{"entity": 1, "positions": [10, 15]}], "max_distance": 10.0},
+        {"source": [{"entity": 1, "positions": [1, 2]}], "site": [{"entity": 1, "positions": [20]}], "max_distance": 7.5}
+      ]
+    }
+  },
+  "monomer_pair": {
+    "system": "monomer",
+    "distance_constraint": {
+      "pair": [{"left": [{"entity": 1, "positions": [2]}], "right": [{"entity": 1, "positions": [19]}], "max_distance": 20.0}]
+    }
+  }
+}

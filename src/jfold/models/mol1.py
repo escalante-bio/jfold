@@ -73,8 +73,9 @@ def constraint_features(
 
 
 class ConstraintTrunkInit(AbstractTrunkInit[Features]):
-    """Build the initial pair like `jfold.blocks.inputs.TrunkInit`, plus the embedded
-    `constraint_features` from `Features.pair_features` when there are any."""
+    """Build the initial pair like `jfold.blocks.inputs.TrunkInit`, plus a linear
+    embedding of `Features.pair_features` when there are any: Mol-1-constraint's
+    `constraint_features` or OpenDDE v2's distance constraints."""
 
     init: inputs.TrunkInit
     constraints: Linear

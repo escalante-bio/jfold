@@ -145,6 +145,121 @@ def test_opendde_refuses_templates():
         opendde.features(system("monomer_template"))
 
 
+OPENDDE_MASKED = json.loads((FIXTURES / "opendde_masked_systems.json").read_text())
+
+
+def masked_system(name: str) -> System:
+    chains = []
+    for c in OPENDDE_MASKED[name]["chains"]:
+        msa = (FIXTURES / c["msa"]).read_text() if "msa" in c else None
+        chains.append(Chain(id=c["id"], sequence=c["sequence"], msa=msa))
+    return System(tuple(chains))
+
+
+@pytest.mark.parametrize("name", sorted(OPENDDE_MASKED))
+def test_opendde_masked_matches_upstream(name):
+    """Check that OpenDDE's view of masked (`X`) residues equals upstream's, and that the
+    atom sites follow the masked backbone."""
+    ours = opendde.features(masked_system(name))
+    upstream = fixture("opendde", name)
+    np.testing.assert_array_equal(ours["ref_pos"], centred_conformer(upstream))
+    assert_matches(
+        {k: v for k, v in ours.items() if k != "ref_pos"}, FIXTURES / f"opendde_{name}.npz"
+    )
+    sites = opendde.atom_sites(masked_system(name))
+    assert sites.atom_name == tuple(upstream["aux_atom_name"])
+    np.testing.assert_array_equal(sites.token, upstream["atom_to_token_idx"])
+
+
+OPENDDE_CONSTRAINT_CASES = json.loads((FIXTURES / "opendde_constraint_systems.json").read_text())
+
+
+def distance_constraints(name: str, spec: dict) -> opendde.DistanceConstraints:
+    """Build `DistanceConstraints` from upstream's JSON `distance_constraint`, where entity
+    `n` is the system's `n`th chain."""
+    chains = [c.id for c in system(name).chains]
+
+    def select(selectors):
+        out = []
+        for s in selectors:
+            chain = chains[s["entity"] - 1]
+            out += [(chain, n) for n in s["positions"]] if "positions" in s else [chain]
+        return out
+
+    return opendde.DistanceConstraints(
+        pair=[
+            opendde.PairDistance(
+                select(c["left"]), select(c["right"]), c["max_distance"], c.get("min_distance", 0)
+            )
+            for c in spec.get("pair", [])
+        ],
+        site=[
+            opendde.SiteDistance(select(c["source"]), select(c["site"]), c["max_distance"])
+            for c in spec.get("site", [])
+        ],
+    )
+
+
+@pytest.mark.parametrize("name", sorted(OPENDDE_CONSTRAINT_CASES))
+def test_opendde_constraints_match_upstream(name):
+    """Check that OpenDDE's view builds upstream's `distance_constraint` tensor."""
+    case = OPENDDE_CONSTRAINT_CASES[name]
+    constraints = distance_constraints(case["system"], case["distance_constraint"])
+    ours = opendde.features(system(case["system"]), constraints=constraints)
+    assert_matches(
+        {k: ours[k] for k in ("asym_id", "distance_constraint")}, FIXTURES / f"opendde_{name}.npz"
+    )
+    pair = opendde_model.features(ours).pair_features
+    np.testing.assert_array_equal(pair, ours["distance_constraint"])
+
+
+def test_opendde_without_constraints_has_no_pair_features():
+    assert "distance_constraint" not in opendde.features(system("dimer"))
+    assert opendde_model.features(opendde.features(system("dimer"))).pair_features is None
+
+
+@pytest.mark.parametrize(
+    "spec, match",
+    [
+        ([opendde.PairDistance(["A"], [("B", 1)], 33.0)], "at most 32"),
+        ([opendde.PairDistance(["A"], [("B", 1)], 0.0)], "positive"),
+        ([opendde.PairDistance(["A"], [("B", 1)], 5.0, 6.0)], "exceeds"),
+        ([opendde.PairDistance(["A"], [("A", 3)], 5.0)], "to itself"),
+        ([opendde.PairDistance(["C"], [("A", 3)], 5.0)], "'C' is not in the system"),
+        ([opendde.PairDistance([("A", 23)], ["B"], 5.0)], "not in the system"),
+        (
+            [
+                opendde.PairDistance([("A", 1)], [("B", 1)], 5.0),
+                opendde.PairDistance([("A", 1)], [("B", 1)], 9.0, 6.0),
+            ],
+            "do not intersect",
+        ),
+    ],
+)
+def test_opendde_constraints_refuse_bad_pairs(spec, match):
+    with pytest.raises(ValueError, match=match):
+        opendde.features(system("dimer"), constraints=opendde.DistanceConstraints(pair=spec))
+
+
+@pytest.mark.parametrize(
+    "spec, match",
+    [
+        ([opendde.SiteDistance(["A"], [("A", 3)], 5.0)], "share residues"),
+        (
+            [
+                opendde.SiteDistance(["B"], [("A", 3)], 5.0),
+                opendde.SiteDistance([("A", 1)], [("A", 3)], 5.0),
+            ],
+            "earlier site constraint",
+        ),
+        ([opendde.SiteDistance([], [("A", 3)], 5.0)], "selects no residues"),
+    ],
+)
+def test_opendde_constraints_refuse_bad_sites(spec, match):
+    with pytest.raises(ValueError, match=match):
+        opendde.features(system("dimer"), constraints=opendde.DistanceConstraints(site=spec))
+
+
 CONSTRAINT_CASES = json.loads((FIXTURES / "mol1_constraint_systems.json").read_text())
 
 

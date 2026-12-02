@@ -1,12 +1,15 @@
 """Write OpenDDE's upstream features for the test systems to `tests/featurize/data/`.
 
+The cases in `opendde_constraint_systems.json` are featurized with their
+`distance_constraint`, and only upstream's constraint tensor is kept. The systems in
+`opendde_masked_systems.json` have masked (`X`) positions.
+
     LAYERNORM_TYPE=torch uv run python tools/fixtures/dump_opendde.py
 """
 
 import json
 import os
 import random
-import tempfile
 from pathlib import Path
 
 os.environ.setdefault("LAYERNORM_TYPE", "torch")
@@ -41,10 +44,10 @@ def biotite_compat():
     bonds._atom_count = property(lambda self: self.get_atom_count())
 
 
-def configs(use_msa: bool):
-    from opendde.config.inference import build_inference_config
+def configs(use_msa: bool, architecture: str = "opendde_v1"):
+    from jfold.pretrained.recipes import opendde
 
-    cfg = build_inference_config(model_name="opendde_v1", fill_required_with_null=True)
+    cfg = opendde.configs(architecture)
     cfg.use_msa = use_msa
     cfg.use_template = cfg.use_rna_msa = False
     return cfg
@@ -77,28 +80,30 @@ def relp(feats: dict) -> tuple[np.ndarray, np.ndarray]:
     structural = {k: feats[k].index_select(-1, parent) for k in ids}
     structural["token_index"] = feats["structural_token_index"].long()
     with torch.no_grad():
-        residue = RelativePositionEncoding.generate_relp(module, residue, lazy=False)
-        structural = RelativePositionEncoding.generate_relp(module, structural, lazy=False)
+        residue = RelativePositionEncoding.generate_relp(module, residue)
+        structural = RelativePositionEncoding.generate_relp(module, structural)
     return residue["relp"].numpy(), structural["relp"].numpy()
+
+
+def upstream_features(entry: dict, use_msa: bool, architecture: str = "opendde_v1"):
+    import torch
+    from opendde.data.inference.featurizer import InferenceFeaturizer
+    from opendde.data.inference.input_validation import validate_inference_jobs
+
+    biotite_compat()
+    featurizer = InferenceFeaturizer(configs(use_msa, architecture))
+    np.random.seed(SEED)
+    random.seed(SEED)
+    torch.manual_seed(SEED)
+    data, atom_array = featurizer.featurize(validate_inference_jobs([entry])[0])
+    return data["input_feature_dict"], atom_array
 
 
 def featurize_system(name: str, system: dict) -> dict[str, np.ndarray]:
     import torch
-    from opendde.data.inference.infer_dataloader import InferenceDataset
 
-    biotite_compat()
     entry, use_msa = sample(name, system)
-    cfg = configs(use_msa)
-    with tempfile.TemporaryDirectory() as tmp:
-        path = Path(tmp) / "input.json"
-        path.write_text(json.dumps([entry]))
-        cfg.input_json_path, cfg.seeds, cfg.dump_dir = str(path), [SEED], tmp
-        dataset = InferenceDataset(configs=cfg)
-        np.random.seed(SEED)
-        random.seed(SEED)
-        torch.manual_seed(SEED)
-        data, atom_array, _ = dataset.process_one(dataset.inputs[0])
-    feats = data["input_feature_dict"]
+    feats, atom_array = upstream_features(entry, use_msa)
     out = {}
     for key, value in feats.items():
         if torch.is_tensor(value):
@@ -119,9 +124,28 @@ def featurize_system(name: str, system: dict) -> dict[str, np.ndarray]:
     return out
 
 
+def featurize_constraints(name: str, system: dict, constraint: dict) -> dict[str, np.ndarray]:
+    entry, use_msa = sample(name, system)
+    entry["distance_constraint"] = constraint
+    feats, _ = upstream_features(entry, use_msa, "opendde_v2")
+    return {
+        "asym_id": feats["asym_id"].numpy(),
+        "distance_constraint": feats["constraint_feature"]["distance"].numpy(),
+    }
+
+
 def main():
     systems = json.loads((FIXTURES / "systems.json").read_text())
-    for name, system in systems.items():
+    cases = json.loads((FIXTURES / "opendde_constraint_systems.json").read_text())
+    for name, case in cases.items():
+        out = featurize_constraints(name, systems[case["system"]], case["distance_constraint"])
+        path = FIXTURES / f"opendde_{name}.npz"
+        np.savez_compressed(path, **out)
+        print(
+            f"{path}: {int((out['distance_constraint'][..., [0, 3]] > 0).sum())} constrained pairs"
+        )
+    masked = json.loads((FIXTURES / "opendde_masked_systems.json").read_text())
+    for name, system in (systems | masked).items():
         out = featurize_system(name, system)
         path = FIXTURES / f"opendde_{name}.npz"
         np.savez_compressed(path, **out)

@@ -1,0 +1,19 @@
+{
+  "dimer_masked_binder": {
+    "chains": [
+      {"id": "A", "sequence": "MKTAYIAKQRQISFVKSHFSRQ", "msa": "chain_A.a3m"},
+      {"id": "B", "sequence": "XXXXXXXXXX"}
+    ]
+  },
+  "monomer_masked_msa": {
+    "chains": [
+      {"id": "A", "sequence": "MKTAYXXXXRQISFVKSHFSRX", "msa": "chain_A.a3m"}
+    ]
+  },
+  "dimer_masked_partial": {
+    "chains": [
+      {"id": "A", "sequence": "XKTAYIAKQRQISFVKSHFSRQ"},
+      {"id": "B", "sequence": "GSXXLEDPX"}
+    ]
+  }
+}
