@@ -11,7 +11,7 @@ from jfold.blocks.confidence import PairHead
 from jfold.blocks.msa import AbstractMSAModule
 from jfold.blocks.pairformer import AbstractPairformer
 from jfold.blocks.templates import TemplateEmbedder
-from jfold.nn import LayerNorm, Linear, split_key
+from jfold.nn import LayerNorm, Linear, keep_dtypes, split_key, to_float32
 from jfold.sampling import StructureSampler, UpstreamSampler
 from jfold.sampling.schedules import Schedule
 from jfold.slots import (
@@ -110,7 +110,7 @@ class StructureModel[F](eqx.Module):
         state = self.trunk.init_state(inputs, key=k_init)
 
         def one_pass(state, k):
-            return self.trunk(features, inputs, state, key=k), None
+            return keep_dtypes(self.trunk(features, inputs, state, key=k), state), None
 
         state, _ = jax.lax.scan(one_pass, state, jax.random.split(k_passes, num_passes))
         return inputs, self.trunk.finish(features, state, key=k_finish)
@@ -147,4 +147,5 @@ class StructureModel[F](eqx.Module):
         """Return the confidence logits for the structure `coords`."""
         if self.confidence is None:
             raise NotImplementedError("this model has no confidence head")
-        return self.confidence(features, inputs, state, coords, key=key)
+        # A bfloat16 trunk's outputs enter the head in float32, as upstream's `skip_amp` casts them.
+        return self.confidence(features, to_float32(inputs), to_float32(state), coords, key=key)

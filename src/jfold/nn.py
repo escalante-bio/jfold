@@ -1,6 +1,7 @@
 """Basic layers shared by every block. A module whose only randomness is dropout accepts
 `key=None` while dropout is off, which is the default."""
 
+import dataclasses
 from collections.abc import Callable, Sequence
 
 import equinox as eqx
@@ -10,30 +11,78 @@ from jaxtyping import Array, Bool, Float, PRNGKeyArray
 
 
 class Linear(eqx.Module):
-    """Compute `x @ weight.T + bias`, with the weight in torch's `[out, in]` layout."""
+    """Compute `x @ weight.T + bias`, with the weight in torch's `[out, in]` layout.
+
+    With a `compute_dtype` such as `"bfloat16"`, compute as `torch.autocast` does: cast the
+    input and weights to it, accumulate in float32, and return the result in it."""
 
     weight: Float[Array, "out in"]
     bias: Float[Array, " out"] | None = None
+    compute_dtype: str | None = eqx.field(static=True, default=None)
 
     def __call__(self, x: Float[Array, "... in"]) -> Float[Array, "... out"]:
-        y = jnp.einsum("...i,oi->...o", x, self.weight)
-        return y if self.bias is None else y + self.bias
+        if self.compute_dtype is None:
+            y = jnp.einsum("...i,oi->...o", x, self.weight)
+            return y if self.bias is None else y + self.bias
+        dtype = jnp.dtype(self.compute_dtype)
+        y = jnp.einsum(
+            "...i,oi->...o",
+            x.astype(dtype),
+            self.weight.astype(dtype),
+            preferred_element_type=jnp.float32,
+        )
+        return (y if self.bias is None else y + self.bias).astype(dtype)
+
+
+def with_compute_dtype[M](module: M, dtype: str | None) -> M:
+    """Return `module` with every `Linear` computing in `dtype` (see `Linear`), or in the
+    dtype of its inputs and weights if None."""
+    is_linear = lambda x: isinstance(x, Linear)
+    return jax.tree.map(
+        lambda x: dataclasses.replace(x, compute_dtype=dtype) if is_linear(x) else x,
+        module,
+        is_leaf=is_linear,
+    )
+
+
+def at_least_float32(x: Array) -> Array:
+    """Return `x` in float32 if it is in a narrower floating type, such as bfloat16."""
+    return x.astype(jnp.promote_types(x.dtype, jnp.float32))
+
+
+def softmax(x: Float[Array, "..."], axis: int = -1) -> Float[Array, "..."]:
+    """Softmax computed in at least float32, as `torch.autocast` does."""
+    return jax.nn.softmax(at_least_float32(x), axis=axis)
 
 
 class LayerNorm(eqx.Module):
-    """Layer norm over the last axis, with an optional scale and offset."""
+    """Layer norm over the last axis, with an optional scale and offset, computed in at
+    least float32 and returned in the input's dtype, as upstream's layer norms do."""
 
     weight: Float[Array, " d"] | None
     bias: Float[Array, " d"] | None
     eps: float = eqx.field(static=True, default=1e-5)
 
     def __call__(self, x: Float[Array, "... d"]) -> Float[Array, "... d"]:
-        x = jax.nn.standardize(x, epsilon=self.eps, algorithm="stable")
+        dtype = x.dtype
+        x = jax.nn.standardize(at_least_float32(x), epsilon=self.eps, algorithm="stable")
         if self.weight is not None:
             x = x * self.weight
         if self.bias is not None:
             x = x + self.bias
-        return x
+        return x.astype(dtype)
+
+
+def to_float32[T](tree: T) -> T:
+    """Cast the floating arrays of `tree` to at least float32."""
+    return jax.tree.map(lambda x: at_least_float32(x) if eqx.is_inexact_array(x) else x, tree)
+
+
+def keep_dtypes[T](new: T, old: T) -> T:
+    """Cast the arrays of `new` to the dtypes of the matching arrays of `old`, so a loop
+    carry keeps its dtype: a bfloat16 residual stream stays bfloat16, as under
+    `torch.autocast`."""
+    return jax.tree.map(lambda n, o: n.astype(o.dtype) if eqx.is_array(o) else n, new, old)
 
 
 class Attention(eqx.Module):
@@ -55,9 +104,15 @@ class Attention(eqx.Module):
         bias: Float[Array, "heads q k"] | None,
         key_mask: Bool[Array, " k"],
     ) -> Float[Array, "q d"]:
-        q = self._heads(self.linear_q(q_x))
-        k = self._heads(self.linear_k(kv_x))
-        v = self._heads(self.linear_v(kv_x))
+        # In at least float32, as upstream's attention does even under autocast.
+        q, k, v, bias = to_float32(
+            (
+                self._heads(self.linear_q(q_x)),
+                self._heads(self.linear_k(kv_x)),
+                self._heads(self.linear_v(kv_x)),
+                bias,
+            )
+        )
         o = jax.nn.dot_product_attention(q, k, v, bias=bias, mask=key_mask[None, None, :])
         o = o * self._heads(jax.nn.sigmoid(self.linear_g(q_x)))
         return self.linear_o(o.reshape(*o.shape[:-2], -1))
@@ -197,6 +252,6 @@ def scan_layers[C, M: eqx.Module](
     @jax.checkpoint
     def body(carry, layer_and_key):
         layer, k = layer_and_key
-        return f(eqx.combine(layer, static), carry, k), None
+        return keep_dtypes(f(eqx.combine(layer, static), carry, k), carry), None
 
     return jax.lax.scan(body, carry, (arrays, keys))[0]

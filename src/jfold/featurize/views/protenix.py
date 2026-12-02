@@ -168,7 +168,13 @@ def residue_features(
     labels = [str(i + 1) for i in range(len(system.chains))]
     entity = np.array([sorted(labels).index(label) for label in labels], np.int64)
     ca = np.array([lay.atom(t, "CA") for t in range(num_tokens)])
-    rep = np.array([lay.atom(t, "CA" if c == "G" else "CB") for t, c in enumerate(lay.sequence)])
+
+    def representative(t: int) -> int:
+        """CB, or CA for glycine and OpenDDE's masked residues, which have no CB."""
+        names = lay.names[lay.atom_start[t] : lay.atom_start[t + 1]]
+        return lay.atom(t, "CB" if "CB" in names else "CA")
+
+    rep = np.array([representative(t) for t in range(num_tokens)])
     frame = np.array([[lay.atom(t, a) for a in ("N", "CA", "C")] for t in range(num_tokens)])
     names = np.array([[ord(c) - 32 for c in n.ljust(4)] for n in lay.names])
     atom_chain = lay.chain[lay.atom_to_token]
@@ -376,7 +382,7 @@ def empty_templates(num_tokens: int, aatype: list[int]) -> dict[str, np.ndarray]
     }
 
 
-# Mol-1 and OpenDDE use one gap slot, then three slots of zero padding (ALA).
+# Mol-1 uses one gap slot, then three slots of zero padding (ALA).
 MOL1_TEMPLATE_AATYPE = [GAP, 0, 0, 0]
 
 

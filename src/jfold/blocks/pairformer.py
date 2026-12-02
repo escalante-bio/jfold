@@ -50,18 +50,22 @@ class TriangleMultiplication(eqx.Module):
 
 class TriangleAttention(eqx.Module):
     """Triangle attention around the starting node (AF3 Algorithm 14), or the ending node
-    on the transposed pair, run in blocks of `chunk_size` rows if set to save memory."""
+    on the transposed pair, run in blocks of `chunk_size` rows if set to save memory, or
+    with cuDNN's flash attention in bfloat16 if `flash`."""
 
     norm: LayerNorm
     linear_bias: Linear  # Cz -> heads
     attention: Attention
     chunk_size: int | None = eqx.field(default=None, static=True)
+    flash: bool = eqx.field(default=False, static=True)
 
     def __call__(
         self, z: Float[Array, "T T Cz"], pair_mask: Bool[Array, "T T"]
     ) -> Float[Array, "T T Cz"]:
         z = self.norm(z)
         bias = jnp.moveaxis(self.linear_bias(z), -1, 0)  # [heads, T, T], shared by all rows
+        if self.flash:
+            return _flash_rows(self.attention, z, bias, pair_mask)
         if self.chunk_size is None:
             return jax.vmap(lambda row, m: self.attention(row, row, bias, m))(z, pair_mask)
         num_rows = z.shape[0]
@@ -85,6 +89,121 @@ def _attend_rows(
     mask: Bool[Array, "n T"],
 ) -> Float[Array, "n T Cz"]:
     return jax.vmap(lambda row, m: attention(row, row, bias, m))(rows, mask)
+
+
+FLASH_ALIGN = 16  # cuDNN's backward pass needs sequence lengths that are multiples of 16
+
+
+def _flash_rows(
+    attention: Attention,
+    rows: Float[Array, "R T Cz"],
+    bias: Float[Array, "heads T T"],
+    mask: Bool[Array, "R T"],
+) -> Float[Array, "R T Cz"]:
+    """Attend every row at once with cuDNN's flash attention in bfloat16, so the
+    `[R, heads, T, T]` logits are never stored.
+
+    The pair mask is the outer product of the token mask, so a key is real for every real
+    row or for none. The key mask therefore goes into the one bias shared by all rows; a
+    separate per-row mask would be broadcast against it into the full logits shape. Rows of
+    padded tokens then attend to the real keys, which keeps them finite. The token axis is
+    padded to a multiple of `FLASH_ALIGN`, with those keys masked the same way."""
+    num = rows.shape[1]
+    padding = -num % FLASH_ALIGN
+    heads = attention._heads
+    bf16 = lambda x: jnp.pad(x.astype(jnp.bfloat16), [(0, 0), (0, padding), (0, 0), (0, 0)])
+    q, k, v = (
+        bf16(heads(f(rows))) for f in (attention.linear_q, attention.linear_k, attention.linear_v)
+    )
+    keys = jnp.pad(mask.any(0), (0, padding))
+    bias = jnp.pad(bias.astype(jnp.bfloat16), [(0, 0), (0, padding), (0, padding)])
+    bias = jnp.where(keys, bias, jnp.finfo(jnp.bfloat16).min / 2)[None]
+    o = _cudnn_attention(q, k, v, bias)[:, :num]
+    o = o * heads(jax.nn.sigmoid(attention.linear_g(rows)))
+    return attention.linear_o(o.reshape(*o.shape[:-2], -1))
+
+
+# JAX's batching rule for cuDNN attention merges every batch axis into the attention batch,
+# and so needs a bias per row instead of the one bias shared by all rows. These wrappers
+# batch by folding the mapped axis into the heads instead, which keeps one bias per batch
+# element, and take gradients through cuDNN's own backward pass.
+
+
+def _cudnn(q, k, v, bias):
+    return jax.nn.dot_product_attention(q, k, v, bias=bias, implementation="cudnn")
+
+
+@jax.custom_vjp
+def _cudnn_attention(
+    q: Float[Array, "R T H D"],
+    k: Float[Array, "R T H D"],
+    v: Float[Array, "R T H D"],
+    bias: Float[Array, "1 H T T"],
+) -> Float[Array, "R T H D"]:
+    return _cudnn_forward(q, k, v, bias)
+
+
+@jax.custom_batching.custom_vmap
+def _cudnn_forward(q, k, v, bias):
+    return _cudnn(q, k, v, bias)
+
+
+@jax.custom_batching.custom_vmap
+def _cudnn_backward(q, k, v, bias, g):
+    return jax.vjp(_cudnn, q, k, v, bias)[1](g)
+
+
+def _fold(x: Float[Array, "V R T H D"]) -> Float[Array, "R T VH D"]:
+    x = jnp.moveaxis(x, 0, -3)
+    return x.reshape(*x.shape[:-3], -1, x.shape[-1])
+
+
+def _unfold(x: Float[Array, "R T VH D"], size: int) -> Float[Array, "V R T H D"]:
+    return jnp.moveaxis(x.reshape(*x.shape[:-2], size, -1, x.shape[-1]), -3, 0)
+
+
+def _fold_bias(bias: Float[Array, "V 1 H T T"]) -> Float[Array, "1 VH T T"]:
+    return jnp.moveaxis(bias, 0, 1).reshape(1, -1, *bias.shape[-2:])
+
+
+def _unfold_bias(bias: Float[Array, "1 VH T T"], size: int) -> Float[Array, "V 1 H T T"]:
+    return jnp.moveaxis(bias.reshape(1, size, -1, *bias.shape[-2:]), 1, 0)
+
+
+def _batched(size, in_batched, args):
+    return [x if b else jnp.broadcast_to(x, (size, *x.shape)) for x, b in zip(args, in_batched)]
+
+
+@_cudnn_forward.def_vmap
+def _cudnn_forward_vmap(size, in_batched, q, k, v, bias):
+    q, k, v, bias = _batched(size, in_batched, (q, k, v, bias))
+    return _unfold(_cudnn_forward(_fold(q), _fold(k), _fold(v), _fold_bias(bias)), size), True
+
+
+@_cudnn_backward.def_vmap
+def _cudnn_backward_vmap(size, in_batched, q, k, v, bias, g):
+    q, k, v, bias, g = _batched(size, in_batched, (q, k, v, bias, g))
+    dq, dk, dv, dbias = _cudnn_backward(_fold(q), _fold(k), _fold(v), _fold_bias(bias), _fold(g))
+    return (_unfold(dq, size), _unfold(dk, size), _unfold(dv, size), _unfold_bias(dbias, size)), (
+        True,
+    ) * 4
+
+
+_cudnn_attention.defvjp(
+    lambda q, k, v, bias: (_cudnn_forward(q, k, v, bias), (q, k, v, bias)),
+    lambda res, g: _cudnn_backward(*res, g),
+)
+
+
+def with_flash_triangle_attention[M](model: M, flash: bool = True) -> M:
+    """Return `model` with every `TriangleAttention` using cuDNN's flash attention in
+    bfloat16 (see `TriangleAttention`), or not if `flash` is False."""
+    is_attention = lambda x: isinstance(x, TriangleAttention)
+    return jax.tree.map(
+        lambda x: dataclasses.replace(x, flash=flash) if is_attention(x) else x,
+        model,
+        is_leaf=is_attention,
+    )
 
 
 def with_triangle_chunks[M](model: M, chunk_size: int | None) -> M:

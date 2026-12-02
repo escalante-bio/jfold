@@ -10,10 +10,10 @@ from jaxtyping import Array, Bool, Float, Int
 from jfold.blocks.atoms import Atoms
 from jfold.blocks.denoiser import DiffusionContext, DiffusionModule
 from jfold.blocks.inputs import relative_position_features
-from jfold.blocks.pairformer import PairformerStack
+from jfold.blocks.pairformer import PairformerStack, with_flash_triangle_attention
 from jfold.models import protenix
 from jfold.models.common import arrays
-from jfold.nn import LayerNorm, Linear
+from jfold.nn import LayerNorm, Linear, to_float32, with_compute_dtype
 from jfold.slots import AbstractDiffusionModule, Features, TrunkInputs, TrunkState
 
 # The class of each role in `opendde.data.tokenizer.STRUCTURAL_TOKEN_ROLES`. Class 0 is a
@@ -104,6 +104,7 @@ class StructuralTokenExpander(eqx.Module):
         Float[Array, "M Ci"], Float[Array, "M Cs"], Float[Array, "M M Cz"], Float[Array, "M M"]
     ]:
         parent, role = tokens.parent, tokens.role
+        dtypes = (s.dtype, z.dtype)
         s_inputs = s_inputs[parent] + self.single_inputs_role[role]
         s = s[parent]
         s = s + self.single_out(jax.nn.silu(self.single_hidden(self.single_norm(s))))
@@ -111,14 +112,19 @@ class StructuralTokenExpander(eqx.Module):
         z = z[parent][:, parent]
         pair = StructuralPairFeatures.build(tokens, asym_id)
         z = z + self._project(z, role) + self.pair_embedding(pair)
+        # A bfloat16 trunk's s and z stay bfloat16, as upstream's expander returns them.
+        s, z = s.astype(dtypes[0]), z.astype(dtypes[1])
         return s_inputs, s, z, self.attention_bias(pair)[..., 0]
 
     def _project(self, z: Float[Array, "M M Cz"], role: Int[Array, " M"]) -> Float[Array, "M M Cz"]:
+        """Project each pair by the weights of its (row role, column role). A bfloat16 pair
+        is projected as upstream's autocast linear does: in bfloat16, accumulating in
+        float32."""
 
         def by_row_role(delta, r):
-            weights = self.pair_projection[r][role]  # by column role: [M, out, in]
-            projected = jnp.einsum("ijc,joc->ijo", z, weights)
-            return jnp.where((role == r)[:, None, None], projected, delta), None
+            weights = self.pair_projection[r][role].astype(z.dtype)  # by column: [M, out, in]
+            projected = jnp.einsum("ijc,joc->ijo", z, weights, preferred_element_type=jnp.float32)
+            return jnp.where((role == r)[:, None, None], projected.astype(z.dtype), delta), None
 
         num_roles = self.pair_projection.shape[0]
         delta, _ = jax.lax.scan(by_row_role, jnp.zeros_like(z), jnp.arange(num_roles))
@@ -126,8 +132,7 @@ class StructuralTokenExpander(eqx.Module):
 
 
 class StructuralDiffusion(AbstractDiffusionModule[Features]):
-    """OpenDDE's diffusion slot, which expands, refines and denoises on structural tokens.
-    """
+    """OpenDDE's diffusion slot, which expands, refines and denoises on structural tokens."""
 
     expander: StructuralTokenExpander
     diffusion: DiffusionModule
@@ -148,9 +153,11 @@ class StructuralDiffusion(AbstractDiffusionModule[Features]):
             s, z = self.refiner(s, z, tokens.mask, bias[None])
         return s_inputs, TrunkState(s=s, z=z), bias
 
-    def prepare(self, features: Features, inputs: TrunkInputs, state: TrunkState) -> DiffusionContext:
+    def prepare(
+        self, features: Features, inputs: TrunkInputs, state: TrunkState
+    ) -> DiffusionContext:
         tokens = features.extras
-        s_inputs, state, bias = self.structural_trunk(features, inputs, state)
+        s_inputs, state, bias = to_float32(self.structural_trunk(features, inputs, state))
         context = self.diffusion.context(
             tokens.atoms, s_inputs, state.s, state.z, tokens.relative_positions, tokens.mask
         )
@@ -165,31 +172,51 @@ class StructuralDiffusion(AbstractDiffusionModule[Features]):
 
 
 def features(f: dict) -> Features:
-    """Build Protenix's `Features` with OpenDDE's structural tokens as `extras`."""
+    """Build Protenix's `Features` with OpenDDE's structural tokens as `extras` and any
+    `distance_constraint` as `pair_features`."""
     residues = protenix.features(f)
     a = arrays(f)
     parent = a["parent_residue_idx"]
     return eqx.tree_at(
-        lambda features: features.extras,
+        lambda features: (features.pair_features, features.extras),
         residues,
-        StructuralTokens(
-            parent=parent,
-            role=a["subtoken_role_id"],
-            prev_parent=a["prev_parent_residue_idx"],
-            next_parent=a["next_parent_residue_idx"],
-            mask=jnp.ones(parent.shape[0], bool),
-            atoms=eqx.tree_at(
-                lambda atoms: atoms.atom_to_token,
-                residues.atoms,
-                a["atom_to_structural_token_idx"],
-            ),
-            relative_positions=relative_position_features(
-                a["asym_id"][parent],
-                a["residue_index"][parent],
-                a["entity_id"][parent],
-                a["structural_token_index"],
-                a["sym_id"][parent],
+        (
+            a.get("distance_constraint"),
+            StructuralTokens(
+                parent=parent,
+                role=a["subtoken_role_id"],
+                prev_parent=a["prev_parent_residue_idx"],
+                next_parent=a["next_parent_residue_idx"],
+                mask=jnp.ones(parent.shape[0], bool),
+                atoms=eqx.tree_at(
+                    lambda atoms: atoms.atom_to_token,
+                    residues.atoms,
+                    a["atom_to_structural_token_idx"],
+                ),
+                relative_positions=relative_position_features(
+                    a["asym_id"][parent],
+                    a["residue_index"][parent],
+                    a["entity_id"][parent],
+                    a["structural_token_index"],
+                    a["sym_id"][parent],
+                ),
             ),
         ),
         is_leaf=lambda x: x is None,
+    )
+
+
+def autocast[M: eqx.Module](model: M, dtype: str | None = "bfloat16", *, flash: bool = False) -> M:
+    """Return the OpenDDE `model` with the parts upstream's runner runs under
+    `torch.autocast` computing their linear layers in `dtype`: the trunk and the structural
+    token expander and refiner. The diffusion module and the confidence head stay in
+    float32, as upstream's `skip_amp` keeps them. The input embedder also stays in float32,
+    where upstream autocasts all but its coordinate layers. With `flash`, the triangle
+    attention of the trunk (its MSA module, template embedder and Pairformer) and of the
+    refiner runs with cuDNN's flash attention in bfloat16, as upstream's cuEquivariance
+    kernel does, and needs no row chunks."""
+    parts = lambda m: (m.trunk_init, m.trunk, m.diffusion.expander, m.diffusion.refiner)
+    cast = lambda p: with_flash_triangle_attention(with_compute_dtype(p, dtype), flash)
+    return eqx.tree_at(
+        parts, model, replace=tuple(map(cast, parts(model))), is_leaf=lambda x: x is None
     )

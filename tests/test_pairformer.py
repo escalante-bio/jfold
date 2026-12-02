@@ -8,7 +8,11 @@ import pytest
 import torch
 from reference import assert_finite, mask, pad, randomize, rel_err
 
-from jfold.blocks.pairformer import TriangleAttention, with_triangle_chunks
+from jfold.blocks.pairformer import (
+    TriangleAttention,
+    with_flash_triangle_attention,
+    with_triangle_chunks,
+)
 from jfold.convert import boltz, openfold3, protenix
 
 NUM_TOKENS = 7
@@ -209,6 +213,49 @@ def test_triangle_chunks_under_vmap():
     zs = jax.numpy.stack([z, z.swapaxes(0, 1), 2 * z])
     out = _forward_many(with_triangle_chunks(model, 4), s, zs, token_mask)
     assert rel_err(out, _forward_many(model, s, zs, token_mask)) < 1e-5
+
+
+needs_gpu = pytest.mark.skipif(
+    jax.default_backend() != "gpu", reason="cuDNN flash attention needs a GPU"
+)
+
+
+def _real(z, token_mask):
+    return z * (token_mask[..., :, None] & token_mask[..., None, :])[..., None]
+
+
+@needs_gpu
+def test_flash_triangle_attention_under_vmap():
+    """Check that flash triangle attention mapped over pairs with different padding, and over
+    two axes at once, matches each pair on its own and the XLA path on the real tokens, with
+    gradients."""
+    model, s, z, token_mask = _chunk_inputs(padding=5)
+    flash = with_flash_triangle_attention(model)
+    zs = jax.numpy.stack([z, z.swapaxes(0, 1), 2 * z])
+    masks = jax.numpy.stack([token_mask, mask(NUM_TOKENS - 3, 8), token_mask])
+    many = eqx.filter_jit(lambda m, zs, ms: jax.vmap(lambda z, k: m(s, z, k)[1])(zs, ms))
+    out = many(flash, zs, masks)
+    each = jax.numpy.stack([_forward(flash, s, zs[i], masks[i])[1] for i in range(3)])
+    assert rel_err(_real(out, masks), _real(each, masks)) < 1e-2
+    assert rel_err(_real(out, masks), _real(many(model, zs, masks), masks)) < 1e-2
+
+    nested = eqx.filter_jit(
+        lambda m, zs, ms: jax.vmap(jax.vmap(lambda z, k: m(s, z, k)[1], (0, None)), (None, 0))(
+            zs, ms
+        )
+    )
+    out = nested(flash, zs, masks)
+    assert out.shape == (3, 3, *z.shape)
+    alone = _forward(flash, s, zs[2], masks[1])[1]
+    assert rel_err(_real(out[1, 2], masks[1]), _real(alone, masks[1])) < 1e-2
+
+    @eqx.filter_jit
+    def grads(m, zs, ms):
+        return jax.grad(lambda zs: _real(jax.vmap(lambda z, k: m(s, z, k)[1])(zs, ms), ms).sum())(
+            zs
+        )
+
+    assert rel_err(grads(flash, zs, masks), grads(model, zs, masks)) < 1e-2
 
 
 def _chunk_sizes(tree):

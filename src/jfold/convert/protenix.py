@@ -361,6 +361,8 @@ def msa_rows(m) -> dict[str, int | None]:
     make every pass compute on every row."""
     if hasattr(m, "msa_depth"):
         return {"max_rows": m.msa_depth, "min_rows": None}
+    if hasattr(m, "eval_msa_depth"):  # OpenDDE 2.0
+        return {"max_rows": m.eval_msa_depth, "min_rows": None}
     cfg = m.msa_configs
     if cfg["strategy"] != "random":
         raise NotImplementedError(f"MSA sampling strategy {cfg['strategy']!r}")
@@ -457,6 +459,10 @@ def structure_model(m, *, outer_product_first: bool = True) -> StructureModel:
     if hasattr(m, "constraint_conditioner"):
         trunk_init = ConstraintTrunkInit(
             init=trunk_init, constraints=mol1_constraints(m.constraint_conditioner)
+        )
+    if hasattr(m, "constraint_embedder"):  # OpenDDE v2
+        trunk_init = ConstraintTrunkInit(
+            init=trunk_init, constraints=linear(m.constraint_embedder.distance_z_embedder)
         )
     return StructureModel(
         input_embedder=input_embedder(m.input_embedder),

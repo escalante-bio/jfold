@@ -15,7 +15,8 @@ Package paths are relative to `~/jfold/.venv/lib/python3.12/site-packages/`.
   7cad393). The fixtures and jfold's Protenix checkpoint test come from its
   `protenix.data.template.featurize`.
 - `mol` is Mol-1 (`molence` 1.0.0), forked from upstream Protenix bd54a05.
-- `opendde` is OpenDDE 1.0.0, from the same upstream Protenix base.
+- `opendde` is OpenDDE 2.0.0 (PyPI), from the same upstream Protenix base. Its
+  featurization is the same for `opendde_v1` and `opendde_v2`.
 
 Contents:
 
@@ -745,16 +746,17 @@ atoms and one-letter code for each `(q, t)` pair; every other position is `-`.
 
 ### 3.1 Entry point
 
-`opendde/data/inference/infer_dataloader.py:InferenceDataset(configs).process_one(entry)`,
-with `configs = build_inference_config(model_name="opendde_v1", fill_required_with_null=True)`
-and:
+`opendde/data/inference/featurizer.py:InferenceFeaturizer(configs).featurize(job)`, where
+`job` is an entry of `input_validation.py:validate_inference_jobs(json)` and
+`configs = build_inference_config(model_name="opendde_v1", fill_required_with_null=True)`
+with:
 
 - `use_template = use_rna_msa = False`;
 - `use_msa` = whether any chain has `unpairedMsaPath`. The fixtures and the view's
   default set it this way; jfold's checkpoint test uses `False`.
 
-`get_inference_dataloader` wraps the same call in a `DataLoader`
-(`num_workers = 0` by default). `tools/fixtures/dump_opendde.py` calls `process_one` directly.
+The runner (`runner/inference.py`) makes the same call for each job and seed.
+`tools/fixtures/dump_opendde.py` calls `featurize` directly.
 
 **Templates: none given.** OpenDDE's `InferenceTemplateFeaturizer.make_template_feature`
 reads `templatesPath` only as an `.a3m` or `.hhr` of template-search hits (Mol-1's first kind,
@@ -767,7 +769,7 @@ from upstream's `Templates.as_opendde_dict`; that is not OpenDDE's inference pat
 
 **CCD data:** `configs.data.ccd_components_file`, by default
 `~/.cache/opendde/common/components.cif` and its `.rdkit_mol.pkl`.
-`InferenceDataset.__init__` installs it with `ccd.set_ccd_cache_paths`.
+`InferenceFeaturizer.__init__` installs it with `ccd.set_ccd_cache_paths`.
 
 **biotite 1.7:** the featurizer uses `BondList` private attributes. Run
 `_biotite_compat()`, copied from `tests/test_checkpoint_opendde.py` and
@@ -779,8 +781,14 @@ from upstream's `Templates.as_opendde_dict`; that is not OpenDDE's inference pat
 `get_token_frame`, `inherit_parent_backbone_frames` and `get_polymer_residue_graph`.
 
 **Same as Mol-1:** the residue-level dict, every key equal on all fixtures, including
-the MSA convention with the duplicated query and the 4-slot empty templates. The
-exceptions:
+the MSA convention with the duplicated query. The exceptions:
+
+- **Empty templates (2.0.0):** all four `template_aatype` slots are 31 (gap), where Mol-1
+  (and OpenDDE 1.0.0) have a gap row and three rows of 0. The template embedder runs on
+  empty templates, so this changes the trunk. 2.0.0 also adds `template_restype`,
+  `template_token_mask`, `template_visibility_id`, `template_all_atom_mask` and
+  `template_all_atom_positions`; with no templates they only gate template geometry that
+  is zero anyway, so the view leaves them out.
 
 - **Conformers:** a third, distinct RDKit pickle (`ref_conf_id = 2`). On the residues checked (ALA, ARG, GLY, LYS, TRP, UNK), heavy-atom RMSD
   is 0.05-1.3 Å against Mol-1 and Protenix, and even ALA differs by 1.3 Å.
@@ -795,6 +803,52 @@ exceptions:
 - **`template_atom_mask`** is int64, not bool.
 - **Extra scalar:** `rna_paired_num_alignments`.
 
+### 3.1a Distance constraints (`opendde_v2`)
+
+A job's `distance_constraint` (`{"pair": [...], "site": [...]}`) becomes
+`input_feature_dict["constraint_feature"]["distance"]`, a `[T,T,5]` float32 tensor from
+`opendde/data/constraint/distance_constraint.py:build_distance_constraint_tensor`.
+Selectors name an `entity` and optionally a `copy` and `positions` (residue numbers); they
+resolve to residue tokens.
+
+| channel | meaning |
+|---|---|
+| 0 | pair present, set at `(i, j)` and `(j, i)` for every `left` × `right` token |
+| 1 | pair `min_distance / 32` (default 0) |
+| 2 | pair `max_distance / 32` |
+| 3 | site present, at `(source, site)` only |
+| 4 | site `max_distance / 32` |
+
+Overlapping pair bounds intersect (larger minimum, smaller maximum). Bounds must lie in
+`[0, 32]` Å (a maximum in `(0, 32]`), a pair may not bound a token to itself, a site's
+source and site tokens must be disjoint, and a site token belongs to at most one site
+entry. `opendde_v2`'s `ConstraintEmbedder` is one bias-free linear from these 5 channels to
+`c_z`, added to `z_init`; `opendde_v1` refuses the feature. The view builds the tensor from
+`DistanceConstraints` as `distance_constraint`; the fixtures are
+`opendde_<case>.npz` for the cases in `opendde_constraint_systems.json`.
+
+### 3.1b Masked residues (`X`)
+
+An `X` in a `proteinChain` (or `N` in an RNA or DNA sequence) marks a position whose
+backbone the model designs. `opendde/data/design/model_view.py` changes the features at
+these positions:
+
+- **Atoms** (`sanitize_unknown_residue_atoms`): only N, CA, C and O, with no CB and no
+  OXT, even at a C-terminus. Their reference conformer is the idealised peptide backbone
+  `target_schema.GENERIC_BACKBONE_REFERENCE`, centred in float32, not CCD UNK's.
+  `atom_to_tokatom_idx` is 0-3, and CA is the distogram, pLDDT and PAE atom.
+- **Structural tokens:** with no side-chain atoms the residue is one `protein_bb` token, as
+  glycine is.
+- **MSA** (`sanitize_masked_external_features`): every row is a gap at a masked column
+  except the query row, which is UNK (20). The profile there is recomputed from that
+  column, and `has_deletion`, `deletion_value` and `deletion_mean` are 0.
+- **Templates:** `template_aatype` is UNK at masked columns in every slot, and template
+  geometry and masks are cleared there (already zero without templates).
+
+`restype` is UNK, as for any `X`. The view does the same through its residue table
+(`opendde.table()`) and `clear_masked`. The fixtures are `opendde_<system>.npz` for the
+systems in `opendde_masked_systems.json`.
+
 ### 3.2 Structural tokens (`opendde/data/tokenizer.py:AtomArrayTokenizer.tokenize_structural`)
 
 Each residue token is split by atom name. The atom array and its order are
@@ -804,7 +858,8 @@ unchanged. `PROTEIN_BACKBONE_ATOMS = {N, CA, C, O, OXT}`.
   - **backbone**: `role = protein_bb = 1`; its atoms are the backbone names, in atom
     order;
   - **side chain**: `role = protein_sc = 2`; all other atoms.
-- **Glycine** (and any residue with no side-chain or backbone atoms): **one** token,
+- **Glycine** (and any residue with no side-chain or backbone atoms, such as a masked
+  residue): **one** token,
   `protein_bb`, holding all of its atoms.
 - The C-terminal backbone token is `N CA C O OXT`. Its atoms are **not contiguous**
   in the atom array, because `OXT` comes after the side chain.

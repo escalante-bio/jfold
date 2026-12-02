@@ -1,9 +1,7 @@
-"""Compare jfold with the released OpenDDE checkpoint (`opendde_v1`) on a small real complex."""
+"""Compare jfold with the released OpenDDE checkpoints (`opendde_v1`, `opendde_v2`) on a small
+real complex."""
 
 import copy
-import json
-import os
-import tempfile
 
 import equinox as eqx
 import jax
@@ -19,6 +17,24 @@ SEQUENCES = ("MKTAYIAKQRQISFVKSHFSRQ", "GSHMLEDPV")
 NUM_RECYCLES = 2
 NOISE_LEVEL = 10.0
 KEY = jax.random.key(0)
+# A pair bound between residues 3 and 7 of the first chain and the whole second chain, and a
+# site on the first chain's residues 15 and 18 near the second chain.
+CONSTRAINT = {
+    "pair": [
+        {
+            "left": [{"entity": 1, "positions": [3, 7]}],
+            "right": [{"entity": 2}],
+            "max_distance": 8.0,
+        }
+    ],
+    "site": [
+        {
+            "source": [{"entity": 2}],
+            "site": [{"entity": 1, "positions": [15, 18]}],
+            "max_distance": 10.0,
+        }
+    ],
+}
 
 
 def _biotite_compat():
@@ -44,46 +60,29 @@ def _biotite_compat():
     bonds._atom_count = property(lambda self: self.get_atom_count())
 
 
-def _configs():
-    from opendde.config.inference import build_inference_config
+def _configs(architecture: str):
+    from jfold.pretrained.recipes import opendde
 
-    configs = build_inference_config(model_name="opendde_v1", fill_required_with_null=True)
+    configs = opendde.configs(architecture)
     configs.use_msa = configs.use_template = configs.use_rna_msa = False
-    configs.triangle_multiplicative = configs.triangle_attention = "torch"
-    configs.enable_diffusion_shared_vars_cache = False
-    configs.enable_efficient_fusion = False
     return configs
 
 
-def _reference_model(configs):
-    """Load the released model from the runner's checkpoint path, as OpenDDE's runner does."""
-    from opendde.utils.download import download_inference_cache, resolve_checkpoint_path
-
-    from jfold import pretrained
-
-    download_inference_cache(configs)
-    return pretrained.upstream("opendde_v1", checkpoint_path=resolve_checkpoint_path(configs))
-
-
-def _featurize(configs) -> dict:
-    from opendde.data.inference.infer_dataloader import get_inference_dataloader
+def _featurize(configs, constraint: dict | None) -> dict:
+    from opendde.data.inference.featurizer import InferenceFeaturizer
+    from opendde.data.inference.input_validation import validate_inference_jobs
+    from opendde.utils.download import download_inference_cache
 
     _biotite_compat()
-    spec = [
-        {
-            "name": "complex",
-            "modelSeeds": [0],
-            "sequences": [{"proteinChain": {"sequence": s, "count": 1}} for s in SEQUENCES],
-        }
-    ]
-    configs = copy.deepcopy(configs)
-    with tempfile.TemporaryDirectory() as tmp:
-        path = os.path.join(tmp, "input.json")
-        with open(path, "w") as f:
-            json.dump(spec, f)
-        configs.input_json_path, configs.seeds, configs.dump_dir = path, [0], tmp
-        data, _, error = next(iter(get_inference_dataloader(configs=configs)))[0]
-    assert not error, error
+    download_inference_cache(configs)
+    spec = {
+        "name": "complex",
+        "modelSeeds": [0],
+        "sequences": [{"proteinChain": {"sequence": s, "count": 1}} for s in SEQUENCES],
+    }
+    if constraint is not None:
+        spec["distance_constraint"] = constraint
+    data, _ = InferenceFeaturizer(configs).featurize(validate_inference_jobs([spec])[0])
     return data["input_feature_dict"]
 
 
@@ -130,16 +129,24 @@ def _trunk(model, features):
     return inputs, state
 
 
-def test_opendde():
+@pytest.mark.parametrize(
+    "name, constraint",
+    [("opendde_v1", None), ("opendde_v2", None), ("opendde_v2", CONSTRAINT)],
+    ids=["v1", "v2", "v2-constrained"],
+)
+def test_opendde(name, constraint):
     from opendde.model.opendde import update_input_feature_dict
 
+    from jfold import pretrained
     from jfold.convert import opendde as convert
     from jfold.models import opendde
     from jfold.slots import TrunkState
 
-    configs = _configs()
-    reference = _reference_model(configs)
-    feats = _featurize(configs)
+    configs = _configs(name)
+    reference = pretrained.upstream(name)
+    feats = _featurize(configs, constraint)
+    if constraint is not None:
+        assert reference.constraint_embedder.distance_z_embedder.weight.abs().max() > 0
     t = update_input_feature_dict(
         reference.relative_position_encoding.generate_relp(copy.deepcopy(feats))
     )
@@ -175,7 +182,10 @@ def test_opendde():
 
     model = assert_round_trip(model)
     assert_schedule(model.sampling, reference.inference_noise_scheduler(N_step=STEPS, device="cpu"))
-    features = opendde.features({k: v.numpy() for k, v in feats.items() if torch.is_tensor(v)})
+    f = {k: v.numpy() for k, v in feats.items() if torch.is_tensor(v)}
+    if constraint is not None:
+        f["distance_constraint"] = feats["constraint_feature"]["distance"].numpy()
+    features = opendde.features(f)
     inputs, state = eqx.filter_jit(_trunk)(model, features)
     errors = {
         "s_inputs": rel_err(inputs.s_inputs, s_inputs),
@@ -214,5 +224,5 @@ def test_opendde():
     }
     print(errors)
     tolerances = {"s_inputs": 1e-4, "denoised": 1e-4, "denoised, padded": 1e-4, "distogram": 1e-4}
-    for name, error in errors.items():
-        assert error < tolerances.get(name, 1e-3), (name, error)
+    for stage, error in errors.items():
+        assert error < tolerances.get(stage, 1e-3), (stage, error)
