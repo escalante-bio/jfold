@@ -218,6 +218,20 @@ def test_opendde_without_constraints_has_no_pair_features():
     assert opendde_model.features(opendde.features(system("dimer"))).pair_features is None
 
 
+def test_opendde_v1_empty_templates():
+    """Check that `opendde_v1` gets OpenDDE 1.0's empty template slots, which its weights
+    were trained with, and that nothing else differs from `opendde_v2`."""
+    v1 = opendde.features(system("dimer"), architecture="opendde_v1")
+    v2 = opendde.features(system("dimer"))
+    np.testing.assert_array_equal(v1["template_aatype"][:, 0], protenix.MOL1_TEMPLATE_AATYPE)
+    np.testing.assert_array_equal(v2["template_aatype"][:, 0], [protenix.GAP] * 4)
+    assert v1.keys() == v2.keys()
+    for k in v1.keys() - {"template_aatype"}:
+        np.testing.assert_array_equal(v1[k], v2[k], err_msg=k)
+    with pytest.raises(ValueError, match="unknown OpenDDE architecture"):
+        opendde.features(system("dimer"), architecture="opendde_v3")
+
+
 @pytest.mark.parametrize(
     "spec, match",
     [

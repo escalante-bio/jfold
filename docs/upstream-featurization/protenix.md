@@ -16,7 +16,8 @@ Package paths are relative to `~/jfold/.venv/lib/python3.12/site-packages/`.
   `protenix.data.template.featurize`.
 - `mol` is Mol-1 (`molence` 1.0.0), forked from upstream Protenix bd54a05.
 - `opendde` is OpenDDE 2.0.0 (PyPI), from the same upstream Protenix base. Its
-  featurization is the same for `opendde_v1` and `opendde_v2`.
+  featurization is the same for `opendde_v1` and `opendde_v2`, but the view gives
+  `opendde_v1` OpenDDE 1.0.0's empty templates (§3).
 
 Contents:
 
@@ -789,6 +790,11 @@ the MSA convention with the duplicated query. The exceptions:
   `template_token_mask`, `template_visibility_id`, `template_all_atom_mask` and
   `template_all_atom_positions`; with no templates they only gate template geometry that
   is zero anyway, so the view leaves them out.
+
+  2.0.0 uses these slots for `opendde_v1` too, but the v1 weights were trained with
+  1.0.0's, and they dock complexes far worse on 2.0.0's (an antibody-antigen DockQ falls
+  from 0.97 to 0.02). The view takes `architecture`: `opendde_v1` gets 1.0.0's slots,
+  `opendde_v2` (the default, and the fixtures) 2.0.0's.
 
 - **Conformers:** a third, distinct RDKit pickle (`ref_conf_id = 2`). On the residues checked (ALA, ARG, GLY, LYS, TRP, UNK), heavy-atom RMSD
   is 0.05-1.3 Å against Mol-1 and Protenix, and even ALA differs by 1.3 Å.
