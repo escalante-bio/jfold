@@ -155,6 +155,10 @@ OpenDDE v2's distance constraints are supported: pass `DistanceConstraints` to
 sequence is a residue whose backbone the model designs, featurized as upstream does. Upstream
 recommends the `opendde_v2_co` weights for this.
 
+The OpenDDE view needs the weights' `architecture`, `opendde_v1` (also the antibody-antigen
+weights) or `opendde_v2`: v1 was trained with OpenDDE 1.0's empty templates, and docks far
+worse on 2.0's.
+
 ## License
 
 The code is MIT-licensed ([LICENSE](LICENSE)). The converted weights keep their upstream

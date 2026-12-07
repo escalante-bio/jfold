@@ -29,7 +29,8 @@ def _indices(x: np.ndarray, ndim: int) -> np.ndarray:
 def test_atom_sites(view_name, name):
     view = importlib.import_module(f"jfold.featurize.views.{view_name}")
     s = system(name)
-    f = view.features(s)
+    # OpenDDE's architectures differ only in their empty templates.
+    f = view.features(s, architecture="opendde_v2") if view_name == "opendde" else view.features(s)
     sites = view.atom_sites(s)
     n = len(sites)
 
