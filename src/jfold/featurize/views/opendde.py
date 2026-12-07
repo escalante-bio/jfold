@@ -12,6 +12,7 @@ reference conformer, and its MSA column holds no residues but the query's UNK.""
 import functools
 from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import Literal
 
 import jax
 import numpy as np
@@ -24,6 +25,7 @@ from jfold.featurize.views.protenix import (
     BACKBONE,
     GAP,
     JFOLD_KEYS,
+    MOL1_TEMPLATE_AATYPE,
     NUM_CLASSES,
     UNK,
     Layout,
@@ -37,8 +39,15 @@ from jfold.featurize.views.protenix import (
 
 # Role ids from upstream's `STRUCTURAL_TOKEN_ROLES`.
 PROTEIN_BB, PROTEIN_SC = 1, 2
-# OpenDDE 2.0 fills all four empty template slots with gaps.
-TEMPLATE_AATYPE = [GAP] * 4
+# An OpenDDE architecture, as in `jfold.pretrained.recipes.opendde`. The antibody-antigen
+# weights are `opendde_v1`, and the design-optimized v2 weights `opendde_v2`.
+Architecture = Literal["opendde_v1", "opendde_v2"]
+# The empty template slots of each architecture: OpenDDE 2.0 fills all four with gaps, while
+# v1 was trained with OpenDDE 1.0's, which are Mol-1's.
+TEMPLATE_AATYPE: dict[Architecture, list[int]] = {
+    "opendde_v1": MOL1_TEMPLATE_AATYPE,
+    "opendde_v2": [GAP] * 4,
+}
 NO_TWIN = -1
 # Upstream divides distance bounds by this, and rejects larger ones.
 MAX_DISTANCE = 32.0
@@ -259,20 +268,26 @@ def distance_constraint(system: System, constraints: DistanceConstraints) -> np.
 def features(
     system: System,
     *,
+    architecture: Architecture,
     key: jax.Array | None = None,
     use_msa: bool | None = None,
     constraints: DistanceConstraints | None = None,
 ) -> dict[str, np.ndarray]:
     """Return OpenDDE's feature dict, randomly rotating then translating each reference
     conformer if `key` is given. With `constraints`, the dict also holds
-    `distance_constraint`, which only `opendde_v2` takes."""
+    `distance_constraint`, which only `opendde_v2` takes.
+
+    `architecture` is the weights' architecture. It sets the empty template slots, which
+    change the trunk, so features for one architecture do not suit the other."""
+    if architecture not in TEMPLATE_AATYPE:
+        raise ValueError(f"unknown OpenDDE architecture {architecture!r}")
     system = system.without_templates("OpenDDE")
     if use_msa is None:
         use_msa = any(c.msa is not None for c in system.chains)
     lay = layout(system, table())
     f = residue_features(system, lay, key, translate_first=False)
     f |= mol1_msa(system, use_msa)
-    f |= empty_templates(lay.num_tokens, TEMPLATE_AATYPE)
+    f |= empty_templates(lay.num_tokens, TEMPLATE_AATYPE[architecture])
     f = clear_masked(f, np.array([c == "X" for c in lay.sequence]))
     f |= structural_tokens(lay, f["frame_atom_index"])
     out = {k: f[k] for k in KEYS}

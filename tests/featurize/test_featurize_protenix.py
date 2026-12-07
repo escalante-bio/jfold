@@ -1,5 +1,6 @@
 """Test the Protenix-family `jfold.featurize` views (Protenix, Mol-1, OpenDDE) against upstream."""
 
+import functools
 import json
 
 import jax
@@ -14,6 +15,12 @@ from jfold.models import opendde as opendde_model
 from jfold.models import protenix as protenix_model
 
 VIEWS = {"protenix": protenix, "mol1": mol1, "opendde": opendde}
+# Each view's `features`. The OpenDDE fixtures have `opendde_v2`'s empty templates.
+FEATURIZE = {
+    "protenix": protenix.features,
+    "mol1": mol1.features,
+    "opendde": functools.partial(opendde.features, architecture="opendde_v2"),
+}
 ADAPTERS = {
     "protenix": protenix_model.features,
     "mol1": mol1_model.features,
@@ -44,7 +51,7 @@ def centred_conformer(upstream: dict) -> np.ndarray:
 @pytest.mark.parametrize("model,name", CASES)
 def test_matches_upstream(model, name):
     """Check that every key equals upstream's, and unposed `ref_pos` is the centred conformer."""
-    ours = VIEWS[model].features(system(name))
+    ours = FEATURIZE[model](system(name))
     upstream = fixture(model, name)
     np.testing.assert_array_equal(ours["ref_pos"], centred_conformer(upstream))
     assert ours["ref_pos"].dtype == np.float32
@@ -74,12 +81,12 @@ def test_pose_replays_upstream(model, name):
 @pytest.mark.parametrize("model", VIEWS)
 def test_pose_is_rigid(model):
     """Check that with a key, each residue's `ref_pos` is a proper rigid motion of its conformer."""
-    view = VIEWS[model]
-    canonical = view.features(system("dimer"))
-    posed = view.features(system("dimer"), key=jax.random.key(0))
+    featurize = FEATURIZE[model]
+    canonical = featurize(system("dimer"))
+    posed = featurize(system("dimer"), key=jax.random.key(0))
     assert not np.allclose(posed["ref_pos"], canonical["ref_pos"])
     assert not np.allclose(
-        posed["ref_pos"], view.features(system("dimer"), key=jax.random.key(1))["ref_pos"]
+        posed["ref_pos"], featurize(system("dimer"), key=jax.random.key(1))["ref_pos"]
     )
     for k in canonical.keys() - {"ref_pos"}:
         np.testing.assert_array_equal(posed[k], canonical[k], err_msg=k)
@@ -101,7 +108,7 @@ def test_pose_is_rigid(model):
 @pytest.mark.parametrize("model,name", CASES)
 def test_adapter(model, name):
     """Check that the adapter accepts the view's output and gives upstream's relative positions."""
-    ours = VIEWS[model].features(system(name), key=jax.random.key(0))
+    ours = FEATURIZE[model](system(name), key=jax.random.key(0))
     upstream = fixture(model, name)
     features = ADAPTERS[model](ours)
     num_tokens, num_atoms = ours["restype"].shape[0], ours["ref_pos"].shape[0]
@@ -129,7 +136,7 @@ def test_adapter(model, name):
 @pytest.mark.parametrize("name", UNEQUAL)
 def test_template_length_must_match(model, name):
     with pytest.raises(ValueError, match="the template has"):
-        VIEWS[model].features(system(name))
+        FEATURIZE[model](system(name))
 
 
 def test_mol1_refuses_template_it_would_drop():
@@ -142,7 +149,7 @@ def test_mol1_refuses_template_it_would_drop():
 
 def test_opendde_refuses_templates():
     with pytest.raises(NotImplementedError, match="takes no templates"):
-        opendde.features(system("monomer_template"))
+        opendde.features(system("monomer_template"), architecture="opendde_v2")
 
 
 OPENDDE_MASKED = json.loads((FIXTURES / "opendde_masked_systems.json").read_text())
@@ -160,7 +167,7 @@ def masked_system(name: str) -> System:
 def test_opendde_masked_matches_upstream(name):
     """Check that OpenDDE's view of masked (`X`) residues equals upstream's, and that the
     atom sites follow the masked backbone."""
-    ours = opendde.features(masked_system(name))
+    ours = opendde.features(masked_system(name), architecture="opendde_v2")
     upstream = fixture("opendde", name)
     np.testing.assert_array_equal(ours["ref_pos"], centred_conformer(upstream))
     assert_matches(
@@ -205,7 +212,9 @@ def test_opendde_constraints_match_upstream(name):
     """Check that OpenDDE's view builds upstream's `distance_constraint` tensor."""
     case = OPENDDE_CONSTRAINT_CASES[name]
     constraints = distance_constraints(case["system"], case["distance_constraint"])
-    ours = opendde.features(system(case["system"]), constraints=constraints)
+    ours = opendde.features(
+        system(case["system"]), constraints=constraints, architecture="opendde_v2"
+    )
     assert_matches(
         {k: ours[k] for k in ("asym_id", "distance_constraint")}, FIXTURES / f"opendde_{name}.npz"
     )
@@ -214,8 +223,23 @@ def test_opendde_constraints_match_upstream(name):
 
 
 def test_opendde_without_constraints_has_no_pair_features():
-    assert "distance_constraint" not in opendde.features(system("dimer"))
-    assert opendde_model.features(opendde.features(system("dimer"))).pair_features is None
+    f = opendde.features(system("dimer"), architecture="opendde_v2")
+    assert "distance_constraint" not in f
+    assert opendde_model.features(f).pair_features is None
+
+
+def test_opendde_v1_empty_templates():
+    """Check that `opendde_v1` gets OpenDDE 1.0's empty template slots, which its weights
+    were trained with, and that nothing else differs from `opendde_v2`."""
+    v1 = opendde.features(system("dimer"), architecture="opendde_v1")
+    v2 = opendde.features(system("dimer"), architecture="opendde_v2")
+    np.testing.assert_array_equal(v1["template_aatype"][:, 0], protenix.MOL1_TEMPLATE_AATYPE)
+    np.testing.assert_array_equal(v2["template_aatype"][:, 0], [protenix.GAP] * 4)
+    assert v1.keys() == v2.keys()
+    for k in v1.keys() - {"template_aatype"}:
+        np.testing.assert_array_equal(v1[k], v2[k], err_msg=k)
+    with pytest.raises(ValueError, match="unknown OpenDDE architecture"):
+        opendde.features(system("dimer"), architecture="opendde_v3")
 
 
 @pytest.mark.parametrize(
@@ -238,7 +262,11 @@ def test_opendde_without_constraints_has_no_pair_features():
 )
 def test_opendde_constraints_refuse_bad_pairs(spec, match):
     with pytest.raises(ValueError, match=match):
-        opendde.features(system("dimer"), constraints=opendde.DistanceConstraints(pair=spec))
+        opendde.features(
+            system("dimer"),
+            constraints=opendde.DistanceConstraints(pair=spec),
+            architecture="opendde_v2",
+        )
 
 
 @pytest.mark.parametrize(
@@ -257,7 +285,11 @@ def test_opendde_constraints_refuse_bad_pairs(spec, match):
 )
 def test_opendde_constraints_refuse_bad_sites(spec, match):
     with pytest.raises(ValueError, match=match):
-        opendde.features(system("dimer"), constraints=opendde.DistanceConstraints(site=spec))
+        opendde.features(
+            system("dimer"),
+            constraints=opendde.DistanceConstraints(site=spec),
+            architecture="opendde_v2",
+        )
 
 
 CONSTRAINT_CASES = json.loads((FIXTURES / "mol1_constraint_systems.json").read_text())
