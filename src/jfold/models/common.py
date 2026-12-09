@@ -3,7 +3,19 @@
 import jax
 import jax.numpy as jnp
 import numpy as np
-from jaxtyping import Array, Float
+from jaxtyping import Array, Bool, Float, Int
+
+
+def atom_positions(
+    atom_to_token: Int[Array, " N"], atom_mask: Bool[Array, " N"], num_tokens: int
+) -> Int[Array, " N"]:
+    """Return each real atom's 0-based index within its token (0 for padding)."""
+    num_atoms = atom_to_token.shape[0]
+    atom_index = jnp.arange(num_atoms)
+    first_atom = jax.ops.segment_min(
+        jnp.where(atom_mask, atom_index, num_atoms), atom_to_token, num_tokens
+    )
+    return jnp.where(atom_mask, atom_index - first_atom[atom_to_token], 0)
 
 
 def as_array(v) -> jax.Array:

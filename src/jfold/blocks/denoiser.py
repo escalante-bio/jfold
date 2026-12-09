@@ -12,6 +12,24 @@ from jfold.nn import LayerNorm, Linear, Transition
 from jfold.slots import AbstractDiffusionModule, Features, TrunkInputs, TrunkState
 
 
+def edm_in(
+    x_noisy: Float[Array, "N 3"], t: Float[Array, ""], sigma_data: float
+) -> Float[Array, "N 3"]:
+    """Scale noisy coordinates for the denoiser's input (`c_in * x_noisy`)."""
+    return x_noisy / jnp.sqrt(t**2 + sigma_data**2)
+
+
+def edm_out(
+    x_noisy: Float[Array, "N 3"],
+    r_update: Float[Array, "N 3"],
+    t: Float[Array, ""],
+    sigma_data: float,
+) -> Float[Array, "N 3"]:
+    """Combine noisy coordinates and denoiser output (`c_skip * x_noisy + c_out * r_update`)."""
+    scale = sigma_data**2 + t**2
+    return sigma_data**2 / scale * x_noisy + sigma_data * t / jnp.sqrt(scale) * r_update
+
+
 class FourierEmbedding(eqx.Module):
     """Compute `cos(2π (t w + b))` with fixed random `w` and `b`."""
 
@@ -50,22 +68,41 @@ class DiffusionConditioning(eqx.Module):
             z = z + transition(z)
         return z
 
-    def single(
-        self, s_trunk: Float[Array, "T Cs"], s_inputs: Float[Array, "T Ci"], t: Float[Array, ""]
+    def single_base(
+        self, s_trunk: Float[Array, "T Cs"], s_inputs: Float[Array, "T Ci"]
     ) -> Float[Array, "T Cs"]:
-        s = self.linear_s(self.norm_s(jnp.concatenate([s_trunk, s_inputs], -1)))
+        """Embed the trunk and input singles once per trunk output."""
+        return self.linear_s(self.norm_s(jnp.concatenate([s_trunk, s_inputs], -1)))
+
+    def single_step(
+        self,
+        s_base: Float[Array, "T Cs"],
+        t: Float[Array, ""],
+        extra: Float[Array, " Cs"] | Float[Array, "T Cs"] | None = None,
+    ) -> Float[Array, "T Cs"]:
+        """Add the noise-level embedding (and any `extra`) to `s_base` and run the transitions."""
         noise = self.fourier(jnp.log(t / self.sigma_data) / 4)
-        s = s + self.linear_noise(self.norm_noise(noise))
+        s = s_base + self.linear_noise(self.norm_noise(noise))
+        if extra is not None:
+            s = s + extra
         for transition in self.transitions_s:
             s = s + transition(s)
         return s
+
+    def single(
+        self,
+        s_trunk: Float[Array, "T Cs"],
+        s_inputs: Float[Array, "T Ci"],
+        t: Float[Array, ""],
+        extra: Float[Array, " Cs"] | Float[Array, "T Cs"] | None = None,
+    ) -> Float[Array, "T Cs"]:
+        return self.single_step(self.single_base(s_trunk, s_inputs), t, extra=extra)
 
 
 class DiffusionContext(eqx.Module):
     """The inputs to a denoising step that depend only on the trunk output."""
 
-    s_trunk: Float[Array, "T Cs"]
-    s_inputs: Float[Array, "T Ci"]
+    s_base: Float[Array, "T Cs"]
     token_mask: Bool[Array, " T"]
     atoms: Atoms
     queries: Float[Array, "N Ca"]
@@ -121,8 +158,7 @@ class DiffusionModule(AbstractDiffusionModule[Features]):
         z = self.conditioning.pair(z_trunk, relative_positions)
         q, c, p = self.encoder.condition(atoms, s_trunk, z)
         return DiffusionContext(
-            s_trunk=s_trunk,
-            s_inputs=s_inputs,
+            s_base=self.conditioning.single_base(s_trunk, s_inputs),
             token_mask=token_mask,
             atoms=atoms,
             queries=q,
@@ -140,8 +176,8 @@ class DiffusionModule(AbstractDiffusionModule[Features]):
     ) -> Float[Array, "N 3"]:
         """Return the denoised positions at noise level `t`."""
         atoms, sigma_data = context.atoms, self.sigma_data
-        s = self.conditioning.single(context.s_trunk, context.s_inputs, t)
-        r = x_noisy / jnp.sqrt(t**2 + sigma_data**2)
+        s = self.conditioning.single_step(context.s_base, t)
+        r = edm_in(x_noisy, t, sigma_data)
         a, q = self.encoder(
             context.queries,
             context.atom_single,
@@ -161,5 +197,4 @@ class DiffusionModule(AbstractDiffusionModule[Features]):
             atoms.atom_to_token,
             atoms.mask,
         )
-        scale = sigma_data**2 + t**2
-        return sigma_data**2 / scale * x_noisy + sigma_data * t / jnp.sqrt(scale) * r_update
+        return edm_out(x_noisy, r_update, t, sigma_data)

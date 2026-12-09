@@ -120,8 +120,6 @@ class DiffusionTransformer(eqx.Module):
         same way, so `z` is standardized once and each layer's scale, offset and projection
         are folded into one weight and bias. This avoids a normalized copy of `z` per layer."""
         p = self.pair_bias
-        if p.linear.compute_dtype is not None:
-            return jax.vmap(lambda pair_bias: pair_bias(z))(p)
         x = jax.nn.standardize(at_least_float32(z), epsilon=p.norm.eps, algorithm="stable")
         weight = p.linear.weight  # [layers, heads, Cz]
         bias = jnp.zeros(weight.shape[:2], x.dtype)
@@ -131,8 +129,18 @@ class DiffusionTransformer(eqx.Module):
             weight = weight * p.norm.weight[:, None, :]
         if p.linear.bias is not None:
             bias = bias + p.linear.bias
+        bias_broadcast = bias.reshape(*bias.shape, *[1] * (z.ndim - 1))
+        if p.linear.compute_dtype is not None:
+            dtype = jnp.dtype(p.linear.compute_dtype)
+            out = jnp.einsum(
+                "...c,lhc->lh...",
+                x.astype(dtype),
+                weight.astype(dtype),
+                preferred_element_type=jnp.float32,
+            )
+            return (out + bias_broadcast).astype(dtype)
         out = jnp.einsum("...c,lhc->lh...", x, weight)
-        return (out + bias.reshape(*bias.shape, *[1] * (z.ndim - 1))).astype(z.dtype)
+        return (out + bias_broadcast).astype(z.dtype)
 
     def __call__(
         self,

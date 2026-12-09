@@ -119,8 +119,8 @@ class AtomAttentionEncoder(eqx.Module):
                 q = c
         index, _ = windows.key_index(mask)
         relu_c = jax.nn.relu(c)
-        p = p + self.linear_c_queries(windows.query_blocks(relu_c))[:, :, None]
-        p = p + self.linear_c_keys(relu_c[index])[:, None]
+        p = p + windows.query_blocks(self.linear_c_queries(relu_c))[:, :, None]
+        p = p + self.linear_c_keys(relu_c)[index][:, None]
         return q, c, p + self.pair_mlp(p)
 
     def __call__(

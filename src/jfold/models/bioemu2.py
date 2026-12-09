@@ -10,7 +10,7 @@ from equinox.nn import Identity
 from jaxtyping import Array, Bool, Float, Int, PRNGKeyArray
 
 from jfold.blocks.atoms import AtomPairEmbedding, Atoms, TrunkToAtoms
-from jfold.blocks.denoiser import DiffusionConditioning, FourierEmbedding
+from jfold.blocks.denoiser import DiffusionConditioning, FourierEmbedding, edm_in, edm_out
 from jfold.blocks.diffusion import DiffusionTransformer
 from jfold.blocks.inputs import TrunkInit, probabilities, relative_position_features
 from jfold.blocks.windows import CenteredWindows, LocalAttention
@@ -205,6 +205,21 @@ class SingleConditioning(eqx.Module):
     def pair(self, z_trunk, relative_positions):
         return self.conditioning.pair(z_trunk, relative_positions)
 
+    def single_base(
+        self,
+        s_trunk: Float[Array, "T Cs"],
+        s_inputs: Float[Array, "T Ci"],
+        dynamics: Dynamics | None = None,
+    ) -> Float[Array, "T Cs"]:
+        s = self.conditioning.single_base(s_trunk, s_inputs)
+        if self.lag_embedding is not None:
+            lag = self.linear_lag(self.lag_embedding(dynamics.lag))
+            s = s + jnp.where(dynamics.is_conditioned, lag, 0.0)
+        return s
+
+    def single_step(self, s_base: Float[Array, "T Cs"], t: Float[Array, ""]) -> Float[Array, "T Cs"]:
+        return self.conditioning.single_step(s_base, t)
+
     def single(
         self,
         s_trunk: Float[Array, "T Cs"],
@@ -212,16 +227,7 @@ class SingleConditioning(eqx.Module):
         t: Float[Array, ""],
         dynamics: Dynamics | None,
     ) -> Float[Array, "T Ca"]:
-        c = self.conditioning
-        if self.lag_embedding is None:
-            return c.single(s_trunk, s_inputs, t)
-        s = c.linear_s(c.norm_s(jnp.concatenate([s_trunk, s_inputs], -1)))
-        s = s + c.linear_noise(c.norm_noise(c.fourier(jnp.log(t / c.sigma_data) / 4)))
-        lag = self.linear_lag(self.lag_embedding(dynamics.lag))
-        s = s + jnp.where(dynamics.is_conditioned, lag, 0.0)
-        for transition in c.transitions_s:
-            s = s + transition(s)
-        return s
+        return self.single_step(self.single_base(s_trunk, s_inputs, dynamics), t)
 
 
 class AtomConditioning(eqx.Module):
@@ -250,8 +256,8 @@ class AtomConditioning(eqx.Module):
         c, p = self.trunk(q, p, s_trunk, z_trunk, atoms.atom_to_token, mask, windows)
         index, _ = windows.key_index(mask)
         relu_c = jax.nn.relu(c)
-        p = p + self.linear_c_queries(windows.query_blocks(relu_c))[:, :, None]
-        p = p + self.linear_c_keys(relu_c[index])[:, None]
+        p = p + windows.query_blocks(self.linear_c_queries(relu_c))[:, :, None]
+        p = p + self.linear_c_keys(relu_c)[index][:, None]
         return q, p + self.pair_mlp(p)
 
     def queries(
@@ -333,8 +339,7 @@ class Readout(eqx.Module):
 class DualStreamContext(eqx.Module):
     """Everything a denoising step needs that depends only on the trunk."""
 
-    s_trunk: Float[Array, "T Cs"]
-    s_inputs: Float[Array, "T Ci"]
+    s_base: Float[Array, "T Cs"]
     a_trunk: Float[Array, "T Ca"]
     queries: Float[Array, "N Ca"]
     atom_biases: Float[Array, "L heads NW queries keys"]
@@ -344,7 +349,6 @@ class DualStreamContext(eqx.Module):
     atom_mask: Bool[Array, " N"]  # the atoms the denoiser moves, which a sampler centres on
     coordinate_mask: Bool[Array, " N"]
     token_mask: Bool[Array, " T"]
-    dynamics: Dynamics | None = None
 
 
 class DualStreamModule(AbstractDiffusionModule[Features]):
@@ -369,9 +373,10 @@ class DualStreamModule(AbstractDiffusionModule[Features]):
         relative_positions = self.relative_positions(features.relative_positions)
         z = self.conditioning.pair(state.z, relative_positions)
         q, p = self.atoms.condition(atoms, state.s, state.z)
+        if self.atoms.frame is not None:
+            q = q + self.atoms.frame(conditioning.dynamics)
         return DualStreamContext(
-            s_trunk=state.s,
-            s_inputs=inputs.s_inputs,
+            s_base=self.conditioning.single_base(state.s, inputs.s_inputs, conditioning.dynamics),
             a_trunk=self.linear_s(self.norm_s(state.s)),
             queries=q,
             atom_biases=self.transformer.atoms.pair_biases(p),
@@ -381,7 +386,6 @@ class DualStreamModule(AbstractDiffusionModule[Features]):
             atom_mask=atoms.mask,
             coordinate_mask=conditioning.coordinate_mask,
             token_mask=features.token_mask,
-            dynamics=conditioning.dynamics,
         )
 
     def __call__(
@@ -390,11 +394,10 @@ class DualStreamModule(AbstractDiffusionModule[Features]):
         x_noisy: Float[Array, "N 3"],
         t: Float[Array, ""],
     ) -> Float[Array, "N 3"]:
-        sigma_data, dynamics = self.sigma_data, context.dynamics
-        r = jnp.where(context.coordinate_mask[:, None], x_noisy, 0.0)
-        r = r / jnp.sqrt(t**2 + sigma_data**2)
-        c = self.conditioning.single(context.s_trunk, context.s_inputs, t, dynamics)
-        q = self.atoms.queries(context.queries, r, dynamics)
+        sigma_data = self.sigma_data
+        r = edm_in(jnp.where(context.coordinate_mask[:, None], x_noisy, 0.0), t, sigma_data)
+        c = self.conditioning.single_step(context.s_base, t)
+        q = context.queries + self.atoms.linear_r(r)
         s = context.a_trunk + self.linear_r(r[context.center_atom])
         s, q = self.transformer(
             s,
@@ -408,8 +411,7 @@ class DualStreamModule(AbstractDiffusionModule[Features]):
             context.token_mask,
         )
         r_update = self.readout(s, q, context.atom_to_token)
-        scale = sigma_data**2 + t**2
-        return sigma_data**2 / scale * x_noisy + sigma_data * t / jnp.sqrt(scale) * r_update
+        return edm_out(x_noisy, r_update, t, sigma_data)
 
 
 NUM_METHODS = 17

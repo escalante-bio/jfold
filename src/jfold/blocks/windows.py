@@ -8,7 +8,7 @@ import jax
 import jax.numpy as jnp
 from jaxtyping import Array, Bool, Float, Int
 
-from jfold.nn import Attention
+from jfold.nn import Attention, to_float32
 
 
 class Windows(eqx.Module):
@@ -78,7 +78,19 @@ class LocalAttention(eqx.Module):
         bias: Float[Array, "heads NW queries keys"],
         key_mask: Bool[Array, " N"],
     ) -> Float[Array, "N d"]:
+        att = self.attention
         index, valid = self.windows.key_index(key_mask)
-        q = self.windows.query_blocks(q_x)
-        out = jax.vmap(self.attention, in_axes=(0, 0, 1, 0))(q, kv_x[index], bias, valid)
-        return out.reshape(-1, q_x.shape[-1])[: q_x.shape[0]]
+        # Project once per atom before windowing so overlapping key windows do not repeat K/V.
+        q = self.windows.query_blocks(att._heads(att.linear_q(q_x)))
+        k = att._heads(att.linear_k(kv_x))[index]
+        v = att._heads(att.linear_v(kv_x))[index]
+        q, k, v, bias = to_float32((q, k, v, bias))
+        out = jax.vmap(
+            lambda q, k, v, b, m: jax.nn.dot_product_attention(
+                q, k, v, bias=b, mask=m[None, None, :]
+            ),
+            in_axes=(0, 0, 0, 1, 0),
+        )(q, k, v, bias, valid)
+        out = out.reshape(-1, *out.shape[2:])[: q_x.shape[0]]
+        out = out * att._heads(jax.nn.sigmoid(att.linear_g(q_x)))
+        return att.linear_o(out.reshape(*out.shape[:-2], -1))

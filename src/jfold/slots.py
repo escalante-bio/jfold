@@ -110,6 +110,10 @@ class AbstractDiffusionModule[F](eqx.Module):
     ) -> Float[Array, "N 3"]:
         """Return the denoised positions at noise level `t`."""
 
+    def _autocast(self, cast):
+        """Apply `cast` to any trunk-precision submodules (none for plain denoisers)."""
+        return self
+
 
 class AbstractConfidenceModule[F](eqx.Module):
     """Compute confidence logits for a predicted structure."""

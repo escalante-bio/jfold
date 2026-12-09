@@ -592,6 +592,14 @@ def test_esmc():
     )
     assert_finite((out, grads))
 
+    from jfold.model import autocast
+
+    bf16 = autocast(model, "bfloat16", cast_weights=True)
+    assert bf16.embed.weight.dtype == jnp.bfloat16
+    out_bf16 = _call(f, bf16, vectors, seq_in, mask(n, PADDING))
+    assert out_bf16.dtype == jnp.bfloat16
+    _check(out_bf16[:, :n], ref[:, 0], tol=5e-2)
+
 
 def test_esmc_for_masked_lm():
     """Check `EsmcForMaskedLM`'s logits on a sequence with masked positions."""

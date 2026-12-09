@@ -500,3 +500,30 @@ def test_rows_drawn_as_upstream(case):
     assert (a.min(), a.max()) == (b.min(), b.max())
     assert abs(a.mean() - b.mean()) <= 5 * np.sqrt((a.var() + b.var()) / DRAWS)
     assert np.abs(ours.mean(0) - theirs.mean(0)).max() < 0.07
+
+
+def test_bf16_outer_product_row_count_and_pwa():
+    """Check that bfloat16 outer_product_sum keeps exact row counts past 256 and that
+    bfloat16 PairWeightedAveraging matches float32 within bfloat16 tolerance."""
+    from jfold.blocks.msa import outer_product_sum
+    from jfold.nn import LayerNorm, Linear, with_compute_dtype
+
+    k = jax.random.split(jax.random.key(0), 4)
+    s_rows, t_tokens, c_m, c_h = 301, 5, 8, 4
+    norm = LayerNorm(jnp.ones(c_m), jnp.zeros(c_m))
+    la = Linear(jax.random.normal(k[0], (c_h, c_m)), compute_dtype="bfloat16")
+    lb = Linear(jax.random.normal(k[1], (c_h, c_m)), compute_dtype="bfloat16")
+    m = jax.random.normal(k[2], (s_rows, t_tokens, c_m), jnp.bfloat16)
+    msa_mask = jnp.ones((s_rows, t_tokens), bool)
+    outer, count = outer_product_sum(norm, la, lb, m, msa_mask)
+    assert count.dtype == jnp.float32
+    np.testing.assert_array_equal(np.asarray(count), np.full((t_tokens, t_tokens), s_rows))
+    assert outer.dtype == jnp.bfloat16
+
+    full, (f, s_in, z0) = _module_and_msa(6)
+    mask = jnp.ones(NUM_TOKENS, bool)
+    mm = jnp.ones((6, NUM_TOKENS), bool)
+    _, z_fp32 = full(z0, f, s_in, mm, mask)
+    full_bf16 = with_compute_dtype(full, "bfloat16", cast_weights=True)
+    _, z_bf16 = full_bf16(z0.astype(jnp.bfloat16), f, s_in, mm, mask)
+    assert rel_err(z_bf16, z_fp32) < 5e-2

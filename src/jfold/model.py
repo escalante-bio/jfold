@@ -9,9 +9,9 @@ from jaxtyping import Array, Float, PRNGKeyArray
 
 from jfold.blocks.confidence import PairHead
 from jfold.blocks.msa import AbstractMSAModule
-from jfold.blocks.pairformer import AbstractPairformer
+from jfold.blocks.pairformer import AbstractPairformer, with_flash_triangle_attention
 from jfold.blocks.templates import TemplateEmbedder
-from jfold.nn import LayerNorm, Linear, keep_dtypes, split_key, to_float32
+from jfold.nn import LayerNorm, Linear, keep_dtypes, split_key, to_float32, with_compute_dtype
 from jfold.sampling import StructureSampler, UpstreamSampler
 from jfold.sampling.schedules import Schedule
 from jfold.slots import (
@@ -149,3 +149,40 @@ class StructureModel[F](eqx.Module):
             raise NotImplementedError("this model has no confidence head")
         # A bfloat16 trunk's outputs enter the head in float32, as upstream's `skip_amp` casts them.
         return self.confidence(features, to_float32(inputs), to_float32(state), coords, key=key)
+
+
+def _with_flash[M](module: M, flash: bool) -> M:
+    """Set `flash` on every module with a `flash` field (`TriangleAttention`, `ESMC`)."""
+    is_flash = lambda x: (
+        isinstance(x, eqx.Module) and any(f.name == "flash" for f in dataclasses.fields(x))
+    )
+    return jax.tree.map(
+        lambda x: dataclasses.replace(x, flash=flash) if is_flash(x) else x,
+        with_flash_triangle_attention(module, flash),
+        is_leaf=is_flash,
+    )
+
+
+def autocast[M: eqx.Module](
+    model: M,
+    dtype: str | None = "bfloat16",
+    *,
+    flash: bool = False,
+    cast_weights: bool = False,
+) -> M:
+    """Return `model` with its trunk (and any trunk-precision diffusion pre-refiner, such as
+    OpenDDE's) computing linear layers in `dtype`, keeping the input embedder, diffusion
+    denoiser, distogram and confidence head in float32.
+
+    With `flash`, triangle attention and ESMC attention run with cuDNN's flash attention in
+    bfloat16. With `cast_weights`, linear weights in those parts are also stored in `dtype`
+    to halve their device memory."""
+    cast = lambda p: _with_flash(with_compute_dtype(p, dtype, cast_weights=cast_weights), flash)
+    if not isinstance(model, StructureModel):
+        return cast(model)
+    return dataclasses.replace(
+        model,
+        trunk_init=cast(model.trunk_init),
+        trunk=cast(model.trunk),
+        diffusion=model.diffusion._autocast(cast),
+    )

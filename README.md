@@ -83,6 +83,10 @@ the model's upstream sampler settings (`model.sampling`). The sampling loop unde
 - Dropout uses each upstream's rates and is off until `eqx.nn.inference_mode(model, False)`
   turns it on, except ESMFold2's dropout on its language model's pair features, which upstream
   applies at inference. Call models through `eqx.filter_jit`.
+- `jfold.model.autocast(model, "bfloat16", flash=True, cast_weights=True)` runs the trunk
+  (and OpenDDE's structural expander/refiner) in bfloat16 with cuDNN flash attention for
+  triangle attention and ESMC, keeping the coordinate denoiser and confidence head in
+  float32.
 - `jfold.blocks.pairformer.with_triangle_chunks(model, chunk_size)` makes every triangle
   attention process `chunk_size` rows at a time. This is slower, but it only holds the
   attention maps for `chunk_size` rows at once. It also limits memory under `grad`, because

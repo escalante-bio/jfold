@@ -261,6 +261,32 @@ def test_template_embedder_matches_reference(case, padding):
     assert_finite((out, grads))
 
 
+@pytest.mark.parametrize("compute_dtype", [None, "bfloat16"], ids=["fp32", "bf16"])
+def test_template_embedder_skips_empty_mask(compute_dtype):
+    """Check that an all-False template mask returns zeros (plus any output bias) and finite
+    zero gradients."""
+    from jfold.nn import with_compute_dtype
+
+    module, _, convert, features = _boltz2()
+    randomize(module, seed=0)
+    ours = with_compute_dtype(convert(module), compute_dtype)
+    x = make_templates(NUM_TEMPLATES, NUM_TOKENS, seed=1)
+    z = jnp.array(x.z)
+    if compute_dtype is not None:
+        z = z.astype(jnp.dtype(compute_dtype))
+    tf = jnp.array(features(x))
+    empty = jnp.zeros(NUM_TEMPLATES, bool)
+    mask = jnp.ones(NUM_TOKENS, bool)
+    out = _forward(ours, z, tf, empty, mask)
+    expected = jnp.zeros_like(z)
+    if ours.linear_u.bias is not None:
+        expected = expected + ours.linear_u.bias.astype(expected.dtype)
+    np.testing.assert_array_equal(np.asarray(out), np.asarray(expected))
+    grads = jax.grad(lambda z: _forward(ours, z, tf, empty, mask).sum())(z)
+    assert_finite((out, grads))
+    np.testing.assert_array_equal(np.asarray(grads), 0)
+
+
 @pytest.mark.checkpoint
 def test_constant_template_mask_under_jit():
     """Check a template mask made under jit, which XLA's GPU GEMM fusion once miscompiled."""

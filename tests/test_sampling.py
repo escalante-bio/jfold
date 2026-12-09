@@ -148,6 +148,13 @@ def test_rigid_align_recovers_rigid_motion(align):
     np.testing.assert_allclose(aligned, target, atol=1e-3)
 
 
+@pytest.mark.parametrize("align", [rigid_align, rigid_align_stop_gradient])
+def test_rigid_align_all_zero_mask_is_finite(align):
+    target = _target()
+    aligned = align(target + 1.0, target, jnp.zeros(NUM_ATOMS))
+    assert np.isfinite(np.asarray(aligned)).all()
+
+
 def test_ode_recovers_point_target():
     target = _target()
     denoise = _point_denoiser(target)

@@ -30,9 +30,10 @@ class PairWeightedAveraging(eqx.Module):
     ) -> Float[Array, "S T Cm"]:
         m = self.norm_m(m)
         heads = lambda x: x.reshape(*x.shape[:-1], self.num_heads, -1)
+        v = heads(self.linear_v(m))
         b = jnp.moveaxis(self.linear_b(self.norm_z(z)), -1, 0)  # [heads, T, T]
-        w = softmax(jnp.where(mask[None, None, :], b, -1e9), axis=-1)
-        o = jnp.einsum("hij,sjhc->sihc", w, heads(self.linear_v(m)))
+        w = softmax(jnp.where(mask[None, None, :], b, -1e9), axis=-1).astype(v.dtype)
+        o = jnp.einsum("hij,sjhc->sihc", w, v, preferred_element_type=jnp.float32).astype(v.dtype)
         o = o * heads(jax.nn.sigmoid(self.linear_g(m)))
         return self.linear_o(o.reshape(*o.shape[:-2], -1))
 
@@ -42,9 +43,11 @@ def outer_product_sum(norm, linear_a, linear_b, m, msa_mask):
     m = norm(m)
     mask = msa_mask[..., None].astype(m.dtype)
     a, b = linear_a(m) * mask, linear_b(m) * mask
-    outer = jnp.einsum("sic,sjd->ijcd", a, b)
-    count = jnp.einsum("si,sj->ij", msa_mask.astype(m.dtype), msa_mask.astype(m.dtype))
-    return outer.reshape(*outer.shape[:2], -1), count
+    outer = jnp.einsum("sic,sjd->ijcd", a, b, preferred_element_type=jnp.float32)
+    # Count rows in float32: bfloat16 loses exact integer precision above 256.
+    mask_f32 = msa_mask.astype(jnp.float32)
+    count = jnp.einsum("si,sj->ij", mask_f32, mask_f32)
+    return outer.reshape(*outer.shape[:2], -1).astype(m.dtype), count
 
 
 class OuterProductMean(eqx.Module):

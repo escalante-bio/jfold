@@ -9,6 +9,13 @@ from dataclasses import dataclass
 import jax
 import numpy as np
 
+from jfold.featurize.common import (
+    BOLTZ_GAP,
+    BOLTZ_TOKEN,
+    atom_name_chars,
+    msa_profile,
+    quaternion_to_matrix,
+)
 from jfold.featurize.padding import pad_to, padded_length
 from jfold.featurize.residues import ResidueTable
 from jfold.featurize.sites import AtomSites
@@ -17,9 +24,7 @@ from jfold.featurize.system import THREE_LETTER, Chain, System
 
 # Token ids follow tinyprot's `_tokens`.
 NUM_TOKEN_TYPES = 34
-_AMINO_ACIDS = sorted(name for name in THREE_LETTER.values() if name != "UNK")
-TOKEN = {k: 2 + _AMINO_ACIDS.index(v) for k, v in THREE_LETTER.items() if k != "X"}
-TOKEN |= {"-": 1, "X": 22}
+TOKEN = BOLTZ_TOKEN | {"-": BOLTZ_GAP}
 # Letters an a3m row keeps, as in `_letter_to_std_letter`. Other aligned characters become X.
 _MSA_LETTERS = frozenset(THREE_LETTER) | {"-"}
 MAX_PAIRS = 8192
@@ -159,16 +164,7 @@ def random_pose(key: jax.Array, num_residues: int) -> tuple[np.ndarray, np.ndarr
     k_translation, k_rotation = jax.random.split(key)
     translation = np.array(jax.random.normal(k_translation, (num_residues, 3)), np.float64)
     q = np.array(jax.random.normal(k_rotation, (num_residues, 4)), np.float64)
-    x, y, z, w = (q / np.linalg.norm(q, axis=-1, keepdims=True)).T
-    rotation = np.stack(
-        [
-            np.stack([1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)], -1),
-            np.stack([2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)], -1),
-            np.stack([2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)], -1),
-        ],
-        -2,
-    )
-    return translation, rotation
+    return translation, quaternion_to_matrix(q, scalar_first=False)
 
 
 def pose(
@@ -228,7 +224,7 @@ def features(
     padded = padded_length(num_atoms, ATOM_MULTIPLE)
     pad = lambda x, dtype: pad_to(x, padded, dtype=dtype)
 
-    name_chars = [[ord(c) - 32 for c in n] + [0] * (4 - len(n)) for n in names]
+    name_chars = atom_name_chars(names)
 
     msas = [_chain_msa(chain, taxonomy) for chain in chains]
     pairing, is_paired = pair_rows(msas)
@@ -247,7 +243,7 @@ def features(
         deletions[np.ix_(present, tokens)] = chain_msa.dels[rows[present]]
         msa_paired[:, tokens] = is_paired[:, c, None]
         deletion_mean[tokens] = chain_msa.dels.mean(0)
-        profile[tokens] = np.eye(NUM_TOKEN_TYPES, dtype=np.int64)[classes].mean(0)
+        profile[tokens] = msa_profile(classes, NUM_TOKEN_TYPES, np.float64)
 
     restype = np.array([TOKEN[c] for c in letters], np.int64)
     return {

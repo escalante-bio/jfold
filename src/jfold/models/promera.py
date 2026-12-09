@@ -7,7 +7,7 @@ from jaxtyping import Array, Bool, Float, Int
 
 from jfold.blocks.atoms import Atoms, mean_atoms_to_tokens
 from jfold.blocks.inputs import probabilities, relative_position_features
-from jfold.models.common import arrays, msa_features
+from jfold.models.common import arrays, atom_positions, msa_features
 from jfold.nn import Linear
 from jfold.slots import AbstractInputEmbedder, Features
 
@@ -70,13 +70,8 @@ def features(f: dict) -> Features:
     for standard residues."""
     a = arrays(f)
     num_tokens = a["restype"].shape[0]
-    num_atoms = a["ref_pos"].shape[0]
     atom_mask = a["atom_pad_mask"].astype(bool)
     atom_to_token = a["atom_to_token"]
-    atom_index = jnp.arange(num_atoms)
-    first_atom = jax.ops.segment_min(
-        jnp.where(atom_mask, atom_index, num_atoms), atom_to_token, num_tokens
-    )
     asym_id = a["asym_id"]
     is_epitope = a.get("is_epitope", jnp.zeros(num_tokens))
     return Features(
@@ -112,7 +107,7 @@ def features(f: dict) -> Features:
         token_mask=a["token_pad_mask"].astype(bool),
         asym_id=asym_id,
         rep_atom=a["token_to_rep_atom"],
-        atom_position=jnp.where(atom_mask, atom_index - first_atom[atom_to_token], 0),
+        atom_position=atom_positions(atom_to_token, atom_mask, num_tokens),
         bonds=a["token_bonds"].astype(jnp.float32)[..., None],
         keep_aggregate=~a["is_std"].astype(bool),
         msa_features=msa_features(
