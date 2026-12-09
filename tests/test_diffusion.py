@@ -2,6 +2,7 @@
 
 import equinox as eqx
 import jax
+import jax.numpy as jnp
 import pytest
 import torch
 from reference import assert_finite, mask, pad, randomize, rel_err
@@ -135,9 +136,10 @@ def test_diffusion_transformer_matches_reference(case, padding):
     assert_finite((out, _input_grads(model, a_in, s_in, z_in, token_mask, NUM_TOKENS)))
 
 
+@pytest.mark.parametrize("compute_dtype", [None, "bfloat16"], ids=["fp32", "bf16"])
 @pytest.mark.parametrize("affine", [True, False])
 @pytest.mark.parametrize("shape", [(7, 7), (3, 4, 5)], ids=["pair", "windows"])
-def test_pair_biases_match_each_layer(affine, shape):
+def test_pair_biases_match_each_layer(compute_dtype, affine, shape):
     """Check that the folded pair biases equal each layer's `linear(norm(z))`."""
     from jfold.blocks.diffusion import DiffusionTransformer
     from jfold.nn import LayerNorm, Linear, PairBias
@@ -151,9 +153,13 @@ def test_pair_biases_match_each_layer(affine, shape):
     linear = Linear(
         jax.random.normal(k[2], (layers, heads, c)),
         jax.random.normal(k[3], (layers, heads)) if affine else None,
+        compute_dtype=compute_dtype,
     )
     transformer = DiffusionTransformer(pair_bias=PairBias(norm, linear), layers=None)
     z = 3.0 * jax.random.normal(k[4], (*shape, c)) + 1.0
+    if compute_dtype is not None:
+        z = z.astype(jnp.dtype(compute_dtype))
     expected = jax.vmap(lambda pair_bias: pair_bias(z))(transformer.pair_bias)
-    assert transformer.pair_biases(z).shape == (layers, heads, *shape)
-    assert rel_err(transformer.pair_biases(z), expected) < 1e-5
+    out = transformer.pair_biases(z)
+    assert out.shape == (layers, heads, *shape) and out.dtype == expected.dtype
+    assert rel_err(out, expected) < (1e-5 if compute_dtype is None else 2e-2)

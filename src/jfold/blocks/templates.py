@@ -29,18 +29,30 @@ class TemplateEmbedder(eqx.Module):
         *,
         key: PRNGKeyArray | None = None,
     ) -> Float[Array, "T T Cz"]:
-        base = self.linear_z(self.norm_z(z))
+        def run(_):
+            base = self.linear_z(self.norm_z(z))
 
-        def one_template(features, k):
-            v = base + self.linear_features(features)
-            _, out = self.stack(None, v, mask, key=k)
-            return self.norm_v(out + v if self.add_stack_input else out)
+            def one_template(features, k):
+                v = base + self.linear_features(features)
+                _, out = self.stack(None, v, mask, key=k)
+                return self.norm_v(out + v if self.add_stack_input else out)
 
-        num = template_features.shape[0]
-        keys = None if key is None else jax.random.split(key, num)
-        v = jax.vmap(one_template)(template_features, keys)
-        weights = template_mask.astype(v.dtype)[:, None, None, None]
-        u = (v * weights).sum(0) / jnp.maximum(template_mask.sum(), 1)
-        # The barrier keeps the average out of `linear_u`'s matmul. With a constant mask,
-        # XLA's GPU Triton GEMM fusion (JAX 0.12) folds them together and gets it wrong.
-        return self.linear_u(jax.lax.optimization_barrier(jax.nn.relu(u)))
+            num = template_features.shape[0]
+            keys = None if key is None else jax.random.split(key, num)
+            v = jax.vmap(one_template)(template_features, keys)
+            weights = template_mask.astype(v.dtype)[:, None, None, None]
+            u = (v * weights).sum(0) / jnp.maximum(template_mask.sum(), 1)
+            # The barrier keeps the average out of `linear_u`'s matmul. With a constant mask,
+            # XLA's GPU Triton GEMM fusion (JAX 0.12) folds them together and gets it wrong.
+            return self.linear_u(jax.lax.optimization_barrier(jax.nn.relu(u)))
+
+        def empty(_):
+            dtype = (
+                jnp.dtype(self.linear_u.compute_dtype)
+                if self.linear_u.compute_dtype is not None
+                else jnp.promote_types(z.dtype, self.linear_u.weight.dtype)
+            )
+            out = jnp.zeros_like(z, dtype=dtype)
+            return out if self.linear_u.bias is None else out + self.linear_u.bias.astype(dtype)
+
+        return jax.lax.cond(template_mask.any(), run, empty, None)

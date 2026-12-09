@@ -4,6 +4,13 @@
 import numpy as np
 
 from jfold.featurize.a3m import parse_a3m
+from jfold.featurize.common import (
+    BOLTZ_GAP,
+    BOLTZ_TOKEN,
+    BOLTZ_UNK,
+    atom_name_chars,
+    msa_profile,
+)
 from jfold.featurize.padding import pad_to, padded_length
 from jfold.featurize.residues import ResidueTable
 from jfold.featurize.sites import AtomSites
@@ -12,9 +19,7 @@ from jfold.featurize.system import THREE_LETTER, System
 
 # Token ids follow the Boltz-1 alphabet.
 NUM_TOKEN_TYPES = 33
-_AMINO_ACIDS = sorted(name for name in THREE_LETTER.values() if name != "UNK")
-TOKEN = {"-": 1, **{k: 2 + _AMINO_ACIDS.index(v) for k, v in THREE_LETTER.items() if k != "X"}}
-TOKEN |= dict.fromkeys("XJBZOU", 22)
+TOKEN = BOLTZ_TOKEN | {"-": BOLTZ_GAP} | dict.fromkeys("JBZOU", BOLTZ_UNK)
 METHOD = {"structure": 7, "equilibrium": 4}  # upstream's "non-md" and "md" methods
 MAX_MSA_ROWS = 4092
 ATOM_WINDOW = 32
@@ -102,7 +107,7 @@ def features(
     padded = padded_length(num_atoms, ATOM_WINDOW)
     pad = lambda x, value=0: pad_to(x, padded, value)
 
-    name_encoding = np.array([[ord(c) - 32 for c in n] + [0] * (4 - len(n)) for n in names])
+    name_encoding = atom_name_chars(names)
     real = pad(np.ones(num_atoms, bool), False)
 
     msa, deletions, paired = _msa(chains, paired_queries)
@@ -137,7 +142,7 @@ def features(
         "msa_paired": paired,
         "has_deletion": deletions > 0,
         "deletion_value": deletion_value,
-        "profile": msa_one_hot.astype(np.float32).mean(0),
+        "profile": msa_profile(msa, NUM_TOKEN_TYPES, np.float32),
         "deletion_mean": deletion_value.mean(0),
         "pocket_feature": np.zeros(num_tokens, np.int64),
         "method_feature": np.full(num_tokens, METHOD[mode], np.int64),

@@ -34,15 +34,22 @@ class Linear(eqx.Module):
         return (y if self.bias is None else y + self.bias).astype(dtype)
 
 
-def with_compute_dtype[M](module: M, dtype: str | None) -> M:
+def with_compute_dtype[M](module: M, dtype: str | None, *, cast_weights: bool = False) -> M:
     """Return `module` with every `Linear` computing in `dtype` (see `Linear`), or in the
-    dtype of its inputs and weights if None."""
+    dtype of its inputs and weights if None. With `cast_weights`, also store each `Linear`'s
+    weight in `dtype`."""
     is_linear = lambda x: isinstance(x, Linear)
-    return jax.tree.map(
-        lambda x: dataclasses.replace(x, compute_dtype=dtype) if is_linear(x) else x,
-        module,
-        is_leaf=is_linear,
-    )
+
+    def convert(x):
+        if not is_linear(x):
+            return x
+        if cast_weights and dtype is not None:
+            return dataclasses.replace(
+                x, weight=x.weight.astype(jnp.dtype(dtype)), compute_dtype=dtype
+            )
+        return dataclasses.replace(x, compute_dtype=dtype)
+
+    return jax.tree.map(convert, module, is_leaf=is_linear)
 
 
 def at_least_float32(x: Array) -> Array:

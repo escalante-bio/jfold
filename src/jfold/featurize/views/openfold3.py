@@ -11,6 +11,7 @@ import kalign
 import numpy as np
 
 from jfold.featurize.a3m import parse_a3m
+from jfold.featurize.common import atom_name_chars, quaternion_to_matrix
 from jfold.featurize.residues import ResidueTable
 from jfold.featurize.sites import AtomSites
 from jfold.featurize.sites import atom_sites as _atom_sites
@@ -92,21 +93,7 @@ def _pose(table: ResidueTable, types: list[str], key) -> np.ndarray:
     k_conf, k_rot, k_trans = jax.random.split(key, 3)
     conf = jax.random.randint(k_conf, (len(types),), 0, num_conformers)
     q = jax.random.normal(k_rot, (len(types), 4), jnp.float32)
-    a, b, c, d = jnp.moveaxis(q / jnp.linalg.norm(q, axis=-1, keepdims=True), -1, 0)
-    rot = jnp.stack(
-        [
-            jnp.stack(
-                [a * a + b * b - c * c - d * d, 2 * (b * c - a * d), 2 * (b * d + a * c)], -1
-            ),
-            jnp.stack(
-                [2 * (b * c + a * d), a * a - b * b + c * c - d * d, 2 * (c * d - a * b)], -1
-            ),
-            jnp.stack(
-                [2 * (b * d - a * c), 2 * (c * d + a * b), a * a - b * b - c * c + d * d], -1
-            ),
-        ],
-        -2,
-    )
+    rot = quaternion_to_matrix(q, scalar_first=True)
     trans = jax.random.normal(k_trans, (len(types), 3), jnp.float32)
     x = jnp.array(stacked)[type_index[token], conf[token], within]
     posed = jnp.einsum("nij,nj->ni", rot[token], x) + trans[token]
@@ -253,7 +240,7 @@ def features(system: System, *, key=None) -> dict[str, np.ndarray]:
     names = [n for t in types for n in table[t].atoms]
     elements = np.concatenate([table[t].elements for t in types])
     charges = np.concatenate([table[t].charges for t in types])
-    name_chars = np.array([[ord(ch) - 32 for ch in n.ljust(4)] for n in names])
+    name_chars = atom_name_chars(names)
 
     # Chains with shallower MSAs are padded with gap rows.
     per_chain = [_chain_msa(chain) for chain in chains]

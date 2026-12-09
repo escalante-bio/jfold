@@ -4,6 +4,7 @@ import types
 
 import equinox as eqx
 import jax
+import jax.numpy as jnp
 import pytest
 import torch
 from reference import assert_finite, mask, pad, randomize, rel_err
@@ -275,3 +276,67 @@ def test_with_triangle_chunks_sets_every_triangle_attention():
     assert eqx.tree_equal(jax.tree.leaves(chunked), jax.tree.leaves(model))
     assert not eqx.tree_equal(chunked, model)
     assert eqx.tree_equal(with_triangle_chunks(chunked, None), model)
+
+
+def test_opendde_project_matches_naive_and_autocast():
+    """Check OpenDDE's active-role-pair projection against per-pair projection and verify
+    `jfold.model.autocast` on `StructuralTokenExpander`."""
+    from jfold.model import autocast
+    from jfold.models.opendde import PairEmbedding, StructuralTokenExpander
+    from jfold.nn import LayerNorm, Linear
+
+    k = jax.random.split(jax.random.key(0), 6)
+    t_res, cz, r = 6, 8, 7
+    parent = jnp.array([0, 0, 1, 2, 2, 3, 4, 4, 5])
+    role = jnp.array([1, 2, 1, 1, 2, 0, 1, 2, 1])
+    z_res = jax.random.normal(k[0], (t_res, t_res, cz))
+    w = jax.random.normal(k[1], (r, r, cz, cz)) * 0.1
+    expander = StructuralTokenExpander(
+        single_inputs_role=jnp.zeros((r, cz)),
+        single_role=jnp.zeros((r, cz)),
+        single_norm=LayerNorm(jnp.ones(cz), jnp.zeros(cz)),
+        single_hidden=Linear(jnp.eye(cz)),
+        single_out=Linear(jnp.eye(cz)),
+        pair_projection=w,
+        pair_embedding=PairEmbedding(jnp.zeros((4, 2, cz)), jnp.zeros((8, cz))),
+        attention_bias=PairEmbedding(jnp.zeros((4, 2, 1)), jnp.zeros((8, 1))),
+    )
+    z_exp = z_res[parent][:, parent]
+    expected = jnp.einsum("ijc,ijoc->ijo", z_exp, w[role[:, None], role[None, :]])
+    got = eqx.filter_jit(lambda e, z: e._project(z, parent, role))(expander, z_res)
+    assert rel_err(got, expected) < 1e-5
+    grad = eqx.filter_jit(jax.grad(lambda z: expander._project(z, parent, role).sum()))(z_res)
+    assert_finite(grad)
+
+    got_bf16 = eqx.filter_jit(lambda e, z: e._project(z, parent, role))(
+        expander, z_res.astype(jnp.bfloat16)
+    )
+    assert got_bf16.dtype == jnp.bfloat16 and rel_err(got_bf16, expected) < 2e-2
+
+    cast = autocast(expander, "bfloat16", cast_weights=True)
+    assert cast.single_hidden.compute_dtype == "bfloat16"
+    assert cast.single_hidden.weight.dtype == jnp.bfloat16
+
+
+@needs_gpu
+def test_esmc_flash_attention_matches_fp32():
+    """Check ESMC with `autocast(..., flash=True, cast_weights=True)` on a non-16-aligned length."""
+    from esm.models.esmc import EsmcConfig, EsmcModel
+
+    from jfold.convert import esmfold2 as convert
+    from jfold.model import autocast
+
+    m = randomize(
+        EsmcModel(EsmcConfig(hidden_size=32, num_attention_heads=4, num_hidden_layers=2)), 0
+    )
+    esmc = convert.esmc(m)
+    flash = autocast(esmc, "bfloat16", flash=True, cast_weights=True)
+    assert flash.flash and flash.embed.weight.dtype == jnp.bfloat16
+    tokens = jax.nn.one_hot(jnp.array([0, 5, 9, 13, 2, 0, 7, 21, 2]), 64)
+    seq_id = jnp.array([0, 0, 0, 0, 0, 1, 1, 1, 1])
+    tok_mask = jnp.ones(tokens.shape[0], bool)
+    ref = eqx.filter_jit(lambda mod, t: mod(t, seq_id, tok_mask))(esmc, tokens)
+    out = eqx.filter_jit(lambda mod, t: mod(t, seq_id, tok_mask))(flash, tokens)
+    assert out.dtype == jnp.bfloat16 and rel_err(out, ref) < 5e-2
+    grad = eqx.filter_jit(jax.grad(lambda t: flash(t, seq_id, tok_mask).sum()))(tokens)
+    assert_finite((out, grad))

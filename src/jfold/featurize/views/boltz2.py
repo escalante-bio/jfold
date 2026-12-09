@@ -7,6 +7,20 @@ import jax.numpy as jnp
 import numpy as np
 
 from jfold.featurize.alignment import local_alignments
+from jfold.featurize.common import (
+    BOLTZ_GAP as GAP,
+)
+from jfold.featurize.common import (
+    BOLTZ_TOKEN as TOKEN,
+)
+from jfold.featurize.common import (
+    BOLTZ_UNK as UNK,
+)
+from jfold.featurize.common import (
+    atom_name_chars,
+    msa_profile,
+    quaternion_to_matrix,
+)
 from jfold.featurize.padding import pad_to, padded_length
 from jfold.featurize.residues import ResidueTable
 from jfold.featurize.sites import AtomSites
@@ -15,10 +29,6 @@ from jfold.featurize.system import THREE_LETTER, Chain, System, Template
 
 # Token ids follow `boltz.data.const.tokens`.
 NUM_TOKENS = 33
-GAP, UNK = 1, 22
-_AMINO_ACIDS = sorted(name for name in THREE_LETTER.values() if name != "UNK")
-TOKEN = {k: 2 + _AMINO_ACIDS.index(v) for k, v in THREE_LETTER.items() if k != "X"}
-TOKEN["X"] = UNK
 MET = TOKEN["M"]
 # a3m letters as in `const.prot_letter_to_token`. Any other character is an error.
 MSA_TOKEN = TOKEN | dict.fromkeys("XJBZOU", UNK) | {"-": GAP}
@@ -136,25 +146,6 @@ def conformer_ids(num_residues: int, num_conformers: int = 10) -> np.ndarray:
     return np.array([int(rng.choice(num_conformers)) for _ in range(num_residues)], np.int64)
 
 
-def _quaternion_to_matrix(q: jax.Array) -> jax.Array:
-    r, i, j, k = jnp.unstack(q, axis=-1)
-    two_s = 2.0 / (q * q).sum(-1)
-    return jnp.stack(
-        [
-            1 - two_s * (j * j + k * k),
-            two_s * (i * j - k * r),
-            two_s * (i * k + j * r),
-            two_s * (i * j + k * r),
-            1 - two_s * (i * i + k * k),
-            two_s * (j * k - i * r),
-            two_s * (i * k - j * r),
-            two_s * (j * k + i * r),
-            1 - two_s * (i * i + j * j),
-        ],
-        axis=-1,
-    ).reshape(*q.shape[:-1], 3, 3)
-
-
 def pose(ref_pos: np.ndarray, residue: np.ndarray, key: jax.Array) -> jax.Array:
     """Apply upstream's per-residue `center_random_augmentation`, which skips the last
     residue through an off-by-one."""
@@ -162,7 +153,7 @@ def pose(ref_pos: np.ndarray, residue: np.ndarray, key: jax.Array) -> jax.Array:
     key_rotation, key_translation = jax.random.split(key)
     q = jax.random.normal(key_rotation, (n, 4), jnp.float32)
     q = q / jnp.copysign(jnp.sqrt((q * q).sum(-1)), q[:, 0])[:, None]
-    rotation = _quaternion_to_matrix(q)
+    rotation = quaternion_to_matrix(q, scalar_first=True)
     translation = jax.random.normal(key_translation, (n, 3), jnp.float32)
     x = jnp.array(ref_pos, jnp.float32)
     count = jax.ops.segment_sum(jnp.ones(len(residue), jnp.float32), residue, n)
@@ -303,13 +294,12 @@ def features(system: System, *, key: jax.Array | None = None) -> dict[str, np.nd
     ref_pos = np.concatenate(coords).astype(np.float32)
     if key is not None:
         ref_pos = np.asarray(pose(ref_pos, atom_token, key), np.float32)
-    name_chars = np.array([[ord(c) - 32 for c in n.ljust(4)] for n in names])  # pad: 0
+    name_chars = atom_name_chars(names)
     real = np.zeros(padded, bool)
     real[:num_atoms] = True
 
     msa, deletion, msa_paired = _msa(chains)
     deletion_value = (np.pi / 2 * np.arctan(deletion.astype(np.float32) / 3)).astype(np.float32)
-    msa_one_hot = np.eye(NUM_TOKENS, dtype=np.float32)[msa]
 
     zeros = lambda *shape: np.zeros(shape, np.float32)
     contacts = np.zeros((num_tokens, num_tokens, 5), np.int64)
@@ -324,7 +314,7 @@ def features(system: System, *, key: jax.Array | None = None) -> dict[str, np.nd
         "atom_pad_mask": real.astype(np.float32),
         "token_to_rep_atom": np.eye(padded, dtype=np.int64)[rep_atom],
         "res_type": np.eye(NUM_TOKENS, dtype=np.int64)[token],
-        "profile": msa_one_hot.mean(0),
+        "profile": msa_profile(msa, NUM_TOKENS, np.float32),
         "deletion_mean": deletion_value.mean(0),
         "method_feature": np.full(num_tokens, METHOD_XRAY, np.int64),
         "modified": np.zeros(num_tokens, np.int64),

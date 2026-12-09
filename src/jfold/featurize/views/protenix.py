@@ -9,6 +9,7 @@ import jax
 import numpy as np
 
 from jfold.featurize.a3m import parse_a3m
+from jfold.featurize.common import atom_name_chars, msa_profile, quaternion_to_matrix
 from jfold.featurize.residues import ResidueTable
 from jfold.featurize.sites import AtomSites
 from jfold.featurize.sites import atom_sites as _atom_sites
@@ -105,18 +106,7 @@ def centred(lay: Layout) -> np.ndarray:
 def rotation_matrices(q: np.ndarray) -> np.ndarray:
     """Convert scalar-last quaternions to rotation matrices, as scipy's `Rotation.from_quat`
     does."""
-    q = np.asarray(q, np.float64)
-    x, y, z, w = np.moveaxis(q / np.linalg.norm(q, axis=-1, keepdims=True), -1, 0)
-    xx, yy, zz, ww = x * x, y * y, z * z, w * w
-    xy, zw, xz, yw, yz, xw = x * y, z * w, x * z, y * w, y * z, x * w
-    return np.stack(
-        [
-            np.stack([xx - yy - zz + ww, 2 * (xy - zw), 2 * (xz + yw)], -1),
-            np.stack([2 * (xy + zw), -xx + yy - zz + ww, 2 * (yz - xw)], -1),
-            np.stack([2 * (xz - yw), 2 * (yz + xw), -xx - yy + zz + ww], -1),
-        ],
-        -2,
-    )
+    return quaternion_to_matrix(np.asarray(q, np.float64), scalar_first=False)
 
 
 def pose(
@@ -176,7 +166,7 @@ def residue_features(
 
     rep = np.array([representative(t) for t in range(num_tokens)])
     frame = np.array([[lay.atom(t, a) for a in ("N", "CA", "C")] for t in range(num_tokens)])
-    names = np.array([[ord(c) - 32 for c in n.ljust(4)] for n in lay.names])
+    names = atom_name_chars(lay.names)
     atom_chain = lay.chain[lay.atom_to_token]
     chain_start = np.searchsorted(atom_chain, atom_chain)  # first atom of the atom's chain
 
@@ -227,7 +217,7 @@ def encode(row: str) -> list[int]:
 
 
 def _profile(msa: np.ndarray) -> np.ndarray:
-    return one_hot(msa, NUM_CLASSES).sum(0) / msa.shape[0]
+    return msa_profile(msa, NUM_CLASSES, np.float64)
 
 
 def _pad_rows(blocks: list[np.ndarray], value) -> np.ndarray:

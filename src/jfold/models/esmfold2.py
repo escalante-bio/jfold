@@ -18,14 +18,14 @@ from jfold.blocks.confidence import (
     PairHead,
     pairwise_distances,
 )
-from jfold.blocks.denoiser import DiffusionConditioning
+from jfold.blocks.denoiser import DiffusionConditioning, edm_in, edm_out
 from jfold.blocks.diffusion import DiffusionTransformer
 from jfold.blocks.inputs import probabilities, relative_position_features
 from jfold.blocks.msa import MSAModule, outer_product_sum
-from jfold.blocks.pairformer import PairformerStack
+from jfold.blocks.pairformer import FLASH_ALIGN, PairformerStack
 from jfold.blocks.windows import CenteredWindows
 from jfold.model import Recycle
-from jfold.models.common import arrays
+from jfold.models.common import arrays, atom_positions
 from jfold.nn import (
     Dropout,
     LayerNorm,
@@ -33,8 +33,10 @@ from jfold.nn import (
     SinglesToPair,
     SwiGLU,
     Transition,
+    keep_dtypes,
     scan_layers,
     split_key,
+    to_float32,
 )
 from jfold.slots import (
     AbstractConfidenceModule,
@@ -120,6 +122,15 @@ class Rope3D(eqx.Module):
         return bf16(jnp.cos(angles)), bf16(jnp.sin(angles))
 
 
+class SlidingWindowIndex(eqx.Module):
+    """Precomputed atom permutation and sliding-window indices for a fixed atom mask."""
+
+    order: Int[Array, " N"]
+    inv_order: Int[Array, " N"]
+    index: Int[Array, "NW K"]
+    allowed: Bool[Array, "NW Q K"]
+
+
 class SlidingWindowAttention(eqx.Module):
     """Gated self-attention from each atom to the real atoms within `half_window` places of
     it."""
@@ -133,29 +144,40 @@ class SlidingWindowAttention(eqx.Module):
     half_window: int = eqx.field(static=True)
     block: int = eqx.field(static=True, default=32)  # queries per block
 
+    def window_index(self, mask: Bool[Array, " N"]) -> SlidingWindowIndex:
+        """Precompute the real-first atom permutation and sliding-window indices for `mask`."""
+        n = mask.shape[0]
+        order = jnp.argsort(~mask, stable=True)
+        inv_order = jnp.empty_like(order).at[order].set(jnp.arange(n, dtype=order.dtype))
+        windows = CenteredWindows(queries=self.block, keys=self.block + 2 * self.half_window)
+        index, valid = windows.key_index(mask[order])
+        position = windows.query_blocks(jnp.arange(n))
+        near = jnp.abs(position[:, :, None] - index[:, None, :]) <= self.half_window
+        return SlidingWindowIndex(
+            order=order, inv_order=inv_order, index=index, allowed=near & valid[:, None, :]
+        )
+
     def __call__(
         self,
         x: Float[Array, "N d"],
         rope: tuple[Float[Array, "N R"], Float[Array, "N R"]],
         mask: Bool[Array, " N"],
+        *,
+        window_index: SlidingWindowIndex | None = None,
     ) -> Float[Array, "N d"]:
         heads = lambda y: y.reshape(*y.shape[:-1], self.num_heads, -1)
         cos, sin = rope
         q = _rotate(_rms_norm(heads(self.linear_q(x))), cos, sin)
         k = _rotate(_rms_norm(heads(self.linear_k(x))), cos, sin)
         v = heads(self.linear_v(x))
+        w = self.window_index(mask) if window_index is None else window_index
         # Sort real atoms first, keeping their order, so that windows count only real atoms.
-        order = jnp.argsort(~mask, stable=True)
-        q, k, v, m = q[order], k[order], v[order], mask[order]
+        q, k, v = q[w.order], k[w.order], v[w.order]
         windows = CenteredWindows(queries=self.block, keys=self.block + 2 * self.half_window)
-        index, valid = windows.key_index(m)
-        position = windows.query_blocks(jnp.arange(x.shape[0]))
-        near = jnp.abs(position[:, :, None] - index[:, None, :]) <= self.half_window
-        allowed = near & valid[:, None, :]
         out = jax.vmap(lambda q, k, v, a: jax.nn.dot_product_attention(q, k, v, mask=a[None]))(
-            windows.query_blocks(q), k[index], v[index], allowed
+            windows.query_blocks(q), k[w.index], v[w.index], w.allowed
         )
-        out = out.reshape(-1, x.shape[-1])[: x.shape[0]][jnp.argsort(order)]
+        out = out.reshape(-1, x.shape[-1])[: x.shape[0]][w.inv_order]
         return self.linear_o(out * jax.nn.sigmoid(self.linear_g(x)))
 
 
@@ -172,15 +194,19 @@ class SlidingWindowLayer(eqx.Module):
         modulation: Float[Array, "N 6Ca"],
         rope: tuple[Float[Array, "N R"], Float[Array, "N R"]],
         mask: Bool[Array, " N"],
+        *,
+        window_index: SlidingWindowIndex | None = None,
     ) -> Float[Array, "N Ca"]:
         shift_a, scale_a, gate_a, shift_f, scale_f, gate_f = jnp.split(modulation, 6, axis=-1)
-        x = x + gate_a * self.attention(_rms_norm(x) * (1 + scale_a) + shift_a, rope, mask)
+        x = x + gate_a * self.attention(
+            _rms_norm(x) * (1 + scale_a) + shift_a, rope, mask, window_index=window_index
+        )
         return x + gate_f * self.ffn(_rms_norm(x) * (1 + scale_f) + shift_f)
 
 
 class SlidingWindowTransformer(eqx.Module):
-    """Stacked `SlidingWindowLayer`s, whose modulations and rotary angles a sampler computes
-    once."""
+    """Stacked `SlidingWindowLayer`s, whose modulations, window indices and rotary angles a
+    sampler computes once."""
 
     layers: SlidingWindowLayer  # stacked
     rope: Rope3D
@@ -188,16 +214,24 @@ class SlidingWindowTransformer(eqx.Module):
     def modulations(self, c: Float[Array, "N Ca"]) -> Float[Array, "layers N 6Ca"]:
         return jax.vmap(lambda layer: layer.modulation(jax.nn.silu(c)))(self.layers)
 
+    def window_index(self, mask: Bool[Array, " N"]) -> SlidingWindowIndex:
+        return self.layers.attention.window_index(mask)
+
     def __call__(
         self,
         x: Float[Array, "N Ca"],
         modulations: Float[Array, "layers N 6Ca"],
         rope: tuple[Float[Array, "N R"], Float[Array, "N R"]],
         mask: Bool[Array, " N"],
+        *,
+        window_index: SlidingWindowIndex | None = None,
     ) -> Float[Array, "N Ca"]:
+        if window_index is None:
+            window_index = self.window_index(mask)
+
         def step(layer_and_modulation, x, key):
             layer, modulation = layer_and_modulation
-            return layer(x, modulation, rope, mask)
+            return layer(x, modulation, rope, mask, window_index=window_index)
 
         return scan_layers(step, x, (self.layers, modulations))
 
@@ -208,6 +242,7 @@ class AtomContext(eqx.Module):
     single: Float[Array, "N Ca"]
     rope: tuple[Float[Array, "N R"], Float[Array, "N R"]]
     modulations: Float[Array, "layers N 6Ca"]
+    window_index: SlidingWindowIndex
 
 
 class AtomEncoder(eqx.Module):
@@ -226,6 +261,7 @@ class AtomEncoder(eqx.Module):
             single=c,
             rope=self.transformer.rope(atoms.ref_pos, atoms.ref_space_uid),
             modulations=self.transformer.modulations(c),
+            window_index=self.transformer.window_index(atoms.mask),
         )
 
     def __call__(
@@ -241,7 +277,9 @@ class AtomEncoder(eqx.Module):
         q = context.single
         if self.linear_r is not None:
             q = q + self.linear_r(r)
-        q = self.transformer(q, context.modulations, context.rope, mask)
+        q = self.transformer(
+            q, context.modulations, context.rope, mask, window_index=context.window_index
+        )
         a = jax.nn.relu(self.linear_token(q))
         return mean_atoms_to_tokens(a, atom_to_token, mask, num_tokens), q
 
@@ -263,7 +301,9 @@ class AtomDecoder(eqx.Module):
         mask: Bool[Array, " N"],
     ) -> Float[Array, "N 3"]:
         q = q + self.linear_a(a)[atom_to_token]
-        q = self.transformer(q, context.modulations, context.rope, mask)
+        q = self.transformer(
+            q, context.modulations, context.rope, mask, window_index=context.window_index
+        )
         return self.linear_out(self.norm_out(q))
 
 
@@ -297,7 +337,7 @@ def token_features(
 class DiffusionContext(eqx.Module):
     """Everything a denoising step needs that depends only on the trunk."""
 
-    s_inputs: Float[Array, "T Ci"]
+    s_base: Float[Array, "T Cs"]
     token_mask: Bool[Array, " T"]
     atoms: Atoms
     encoder: AtomContext
@@ -333,9 +373,11 @@ class DiffusionModule(AbstractDiffusionModule[Features]):
             single=encoder.single,
             rope=encoder.rope,
             modulations=self.decoder.transformer.modulations(encoder.single),
+            window_index=self.decoder.transformer.window_index(features.atoms.mask),
         )
+        no_trunk = jnp.zeros((inputs.s_inputs.shape[0], 0), inputs.s_inputs.dtype)
         return DiffusionContext(
-            s_inputs=inputs.s_inputs,
+            s_base=self.conditioning.single_base(no_trunk, inputs.s_inputs),
             token_mask=features.token_mask,
             atoms=features.atoms,
             encoder=encoder,
@@ -350,9 +392,8 @@ class DiffusionModule(AbstractDiffusionModule[Features]):
         t: Float[Array, ""],
     ) -> Float[Array, "N 3"]:
         atoms, sigma_data = context.atoms, self.sigma_data
-        no_trunk = jnp.zeros((context.s_inputs.shape[0], 0), context.s_inputs.dtype)
-        s = self.conditioning.single(no_trunk, context.s_inputs, t)
-        r = x_noisy / jnp.sqrt(t**2 + sigma_data**2)
+        s = self.conditioning.single_step(context.s_base, t)
+        r = edm_in(x_noisy, t, sigma_data)
         num_tokens = context.token_mask.shape[0]
         a, q = self.encoder(context.encoder, atoms.atom_to_token, atoms.mask, num_tokens, r)
         a = a + self.linear_s(self.norm_s(s))
@@ -360,8 +401,7 @@ class DiffusionModule(AbstractDiffusionModule[Features]):
         r_update = self.decoder(
             self.norm_a(a), q, context.decoder, atoms.atom_to_token, atoms.mask
         )
-        scale = sigma_data**2 + t**2
-        return sigma_data**2 / scale * x_noisy + sigma_data * t / jnp.sqrt(scale) * r_update
+        return edm_out(x_noisy, r_update, t, sigma_data)
 
 
 class ClampedOuterProductMean(eqx.Module):
@@ -444,6 +484,26 @@ class ConfidenceModule(AbstractConfidenceModule[Features]):
         )
 
 
+def _flash_attend(
+    q: Float[Array, "L H D"],
+    k: Float[Array, "L H D"],
+    v: Float[Array, "L H D"],
+    attend: Bool[Array, "L L"],
+) -> Float[Array, "L H D"]:
+    """Run cuDNN flash attention in bfloat16, padding the sequence axis to `FLASH_ALIGN`."""
+    num = q.shape[0]
+    padding = -num % FLASH_ALIGN
+    bf16 = lambda x: jnp.pad(x.astype(jnp.bfloat16), [(0, padding), (0, 0), (0, 0)])[None]
+    mask = jnp.pad(attend, [(0, padding), (0, padding)])
+    if padding:
+        # Padded rows attend only to themselves so softmax never sees an all-False row.
+        mask = mask.at[num:, num:].set(jnp.eye(padding, dtype=bool))
+    out = jax.nn.dot_product_attention(
+        bf16(q), bf16(k), bf16(v), mask=mask[None, None], implementation="cudnn"
+    )
+    return out[0, :num]
+
+
 class ESMCLayer(eqx.Module):
     """A pre-norm ESMC transformer block with rotary positions and scaled-down residuals."""
 
@@ -463,12 +523,19 @@ class ESMCLayer(eqx.Module):
         x: Float[Array, "L D"],
         rope: tuple[Float[Array, "L R"], Float[Array, "L R"]],
         attend: Bool[Array, "L L"],
+        *,
+        flash: bool = False,
     ) -> Float[Array, "L D"]:
         heads = lambda y: y.reshape(*y.shape[:-1], self.num_heads, -1)
         h = self.norm(x)
         q = _rotate(heads(self.norm_q(self.linear_q(h))), *rope)
         k = _rotate(heads(self.norm_k(self.linear_k(h))), *rope)
-        o = jax.nn.dot_product_attention(q, k, heads(self.linear_v(h)), mask=attend[None])
+        v = heads(self.linear_v(h))
+        if flash:
+            o = _flash_attend(q, k, v, attend)
+        else:
+            q, k, v = to_float32((q, k, v))
+            o = jax.nn.dot_product_attention(q, k, v, mask=attend[None])
         x = x + self.linear_o(o.reshape(x.shape)) / self.residual_scale
         return x + self.transition(x) / self.residual_scale
 
@@ -481,6 +548,7 @@ class ESMC(eqx.Module):
     layers: ESMCLayer  # stacked
     norm: LayerNorm
     rope_base: float = eqx.field(static=True, default=10000.0)
+    flash: bool = eqx.field(static=True, default=False)
 
     def __call__(
         self,
@@ -502,7 +570,7 @@ class ESMC(eqx.Module):
 
         @jax.checkpoint
         def body(x, layer):
-            return layer(x, rope, attend), x
+            return keep_dtypes(layer(x, rope, attend, flash=self.flash), x), x
 
         x, hidden = jax.lax.scan(body, x, self.layers)
         return jnp.concatenate([hidden, self.norm(x)[None]])
@@ -567,11 +635,11 @@ class LanguageModelPair(eqx.Module):
 
     def __call__(self, hidden: Float[Array, "layers T D"]) -> Float[Array, "T T Cz"]:
         x = jnp.einsum(
-            "l,ltc->tc",
+            "l,ltd->td",
             jax.nn.softmax(self.layer_logits),
-            self.linear_hidden(self.norm_hidden(hidden)),
+            self.norm_hidden(hidden),
         )
-        x = self.linear_down(x)
+        x = self.linear_down(self.linear_hidden(x))
         pair = jnp.concatenate([x[:, None] * x[None, :], x[:, None] - x[None, :]], axis=-1)
         pair = self.mlp_out(jax.nn.gelu(self.mlp_in(pair), approximate=False))
         return self.norm_out(pair)
@@ -793,7 +861,7 @@ def features(f: dict, *, r_max: int = 32, s_max: int = 2) -> Features:
     a = arrays(f)
     token_mask = a["token_attention_mask"].astype(bool)
     atom_mask = a["atom_attention_mask"].astype(bool)
-    num_tokens, num_atoms = token_mask.shape[0], atom_mask.shape[0]
+    num_tokens = token_mask.shape[0]
     atom_to_token = jnp.where(atom_mask, a["atom_to_token"], 0)
     res_type = probabilities(a["res_type"], 33)
     msa = msa_mask = None
@@ -812,10 +880,6 @@ def features(f: dict, *, r_max: int = 32, s_max: int = 2) -> Features:
     else:
         profile = res_type * token_mask[:, None]
     deletion_mean = a.get("deletion_mean", jnp.zeros(num_tokens)).astype(jnp.float32)
-    atom_index = jnp.arange(num_atoms)
-    first_atom = jax.ops.segment_min(
-        jnp.where(atom_mask, atom_index, num_atoms), atom_to_token, num_tokens
-    )
     asym_id = a["asym_id"]
     lm_hidden = a.get("lm_hidden_states")
     ref_pos = a["ref_pos"].astype(jnp.float32)
@@ -848,7 +912,7 @@ def features(f: dict, *, r_max: int = 32, s_max: int = 2) -> Features:
         token_mask=token_mask,
         asym_id=asym_id,
         rep_atom=a["distogram_atom_idx"],
-        atom_position=jnp.where(atom_mask, atom_index - first_atom[atom_to_token], 0),
+        atom_position=atom_positions(atom_to_token, atom_mask, num_tokens),
         msa_features=msa,
         msa_mask=msa_mask,
         extras=LanguageModelInput(

@@ -56,7 +56,7 @@ def exponential_update(x, x0, t_hat, sigma_next, step_scale):
 
 def _kabsch(x, target, mask):
     w = mask[:, None]
-    total = w.sum()
+    total = jnp.maximum(w.sum(), 1.0)
     x_c = x - (x * w).sum(0) / total
     target_mean = (target * w).sum(0) / total
     cov = jnp.einsum("ni,nj->ij", w * (target - target_mean), x_c, precision="highest")

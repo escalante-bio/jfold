@@ -6,16 +6,24 @@ import re
 import numpy as np
 
 from jfold.featurize.a3m import parse_a3m
+from jfold.featurize.common import (
+    BOLTZ_GAP as GAP,
+)
+from jfold.featurize.common import (
+    BOLTZ_TOKEN as TOKEN,
+)
+from jfold.featurize.common import (
+    BOLTZ_UNK as UNK,
+)
+from jfold.featurize.common import (
+    atom_name_chars,
+)
 from jfold.featurize.padding import pad_to, padded_length
 from jfold.featurize.residues import ResidueTable
 from jfold.featurize.sites import AtomSites
 from jfold.featurize.sites import atom_sites as _atom_sites
 from jfold.featurize.system import THREE_LETTER, System
 
-# Boltz's 33 token classes.
-GAP, UNK = 1, 22
-_AMINO_ACIDS = sorted(name for name in THREE_LETTER.values() if name != "UNK")
-TOKEN = {k: 2 + _AMINO_ACIDS.index(v) for k, v in THREE_LETTER.items() if k != "X"} | {"X": UNK}
 # ESMC's token ids.
 BOS, EOS = 0, 2
 ESMC_TOKEN = {c: 4 + i for i, c in enumerate("LAGVSERTIDPKQNFYMHWC")} | {"X": 24}
@@ -142,7 +150,7 @@ def features(system: System, *, max_sequences: int | None = None) -> dict[str, n
     padded = padded_length(num_atoms, ATOM_WINDOW, minimum=ATOM_WINDOW)
     pad = lambda x, dtype: pad_to(x, padded, dtype=dtype)
 
-    name_chars = [[ord(c) - 32 for c in n.ljust(4)[:4]] for n in names]  # space -> 0
+    name_chars = atom_name_chars(names)
 
     # Upstream bonds only unknown residues, to their neighbours in the chain.
     bonds = np.zeros((num_tokens, num_tokens, 1), np.float32)

@@ -17,6 +17,7 @@ from typing import Literal
 import jax
 import numpy as np
 
+from jfold.featurize.common import msa_profile
 from jfold.featurize.residues import Residue, ResidueTable
 from jfold.featurize.sites import AtomSites
 from jfold.featurize.sites import atom_sites as _atom_sites
@@ -32,7 +33,6 @@ from jfold.featurize.views.protenix import (
     empty_templates,
     layout,
     mol1_msa,
-    one_hot,
     residue_features,
     residues,
 )
@@ -99,7 +99,7 @@ def clear_masked(f: dict[str, np.ndarray], masked: np.ndarray) -> dict[str, np.n
     msa[:, masked] = GAP
     msa[0, masked] = UNK
     profile = f["profile"].copy()
-    profile[masked] = one_hot(msa[:, masked], NUM_CLASSES, np.float32).mean(0)
+    profile[masked] = msa_profile(msa[:, masked], NUM_CLASSES, np.float32)
     f["msa"], f["profile"] = msa, profile
     for name in ("has_deletion", "deletion_value", "deletion_mean"):
         f[name] = np.where(masked, 0, f[name]).astype(f[name].dtype)

@@ -9,7 +9,6 @@ import numpy as np
 from equinox.nn import Identity
 from jaxtyping import Array, Bool, Float, Int, PRNGKeyArray
 
-from jfold.blocks.atoms import mean_atoms_to_tokens
 from jfold.blocks.confidence import (
     ConfidenceModule,
     DistanceEmbedding,
@@ -17,7 +16,7 @@ from jfold.blocks.confidence import (
     TokenHead,
     pairwise_distances,
 )
-from jfold.blocks.denoiser import DiffusionConditioning
+from jfold.blocks.denoiser import DiffusionConditioning, edm_in, edm_out
 from jfold.blocks.diffusion import DiffusionTransformer, DiffusionTransformerLayer
 from jfold.blocks.inputs import TrunkInit, probabilities, relative_position_features
 from jfold.blocks.pairformer import AbstractPairformer, PairformerLayer, PairformerStack
@@ -469,8 +468,11 @@ class AtomEncoder(eqx.Module):
         q = self.transformer(c + self.linear_r(r), c, biases, mask)
         a = jax.nn.relu(self.linear_token(q))
         num_tokens = mask.shape[0] // ATOMS
-        atom_to_token = jnp.repeat(jnp.arange(num_tokens), ATOMS)
-        return mean_atoms_to_tokens(a, atom_to_token, mask, num_tokens), q
+        a_14 = a.reshape(num_tokens, ATOMS, -1)
+        m_14 = mask.reshape(num_tokens, ATOMS)
+        total = (a_14 * m_14[..., None]).sum(axis=1)
+        count = m_14.astype(a.dtype).sum(axis=1)
+        return total / jnp.maximum(count, 1)[:, None], q
 
 
 class AtomDecoder(eqx.Module):
@@ -497,8 +499,7 @@ class AtomDecoder(eqx.Module):
 class DiffusionContext(eqx.Module):
     """Everything a denoising step needs that depends only on the trunk."""
 
-    s_trunk: Float[Array, "T Cs"]
-    residues: Float[Array, "T 21"]
+    s_base: Float[Array, "T Cs"]
     token_mask: Bool[Array, " T"]
     atom_mask: Bool[Array, " N"]  # the atoms the denoiser moves
     atom_single: Float[Array, "N Ca"]
@@ -529,8 +530,7 @@ class DiffusionModule(AbstractDiffusionModule[AtlasFoldFeatures]):
             features.residues, features.residue_index, features.asym_id, features.token_mask
         )
         return DiffusionContext(
-            s_trunk=state.s,
-            residues=inputs.s_inputs,
+            s_base=self.conditioning.single_base(state.s, inputs.s_inputs),
             token_mask=features.token_mask,
             atom_mask=features.flat_atom_mask,
             atom_single=self.encoder.atom_single(features.residues),
@@ -546,14 +546,13 @@ class DiffusionModule(AbstractDiffusionModule[AtlasFoldFeatures]):
         t: Float[Array, ""],
     ) -> Float[Array, "N 3"]:
         sigma_data, mask, c = self.sigma_data, context.atom_mask, context.atom_single
-        s = self.conditioning.single(context.s_trunk, context.residues, t)
-        r = x_noisy / jnp.sqrt(t**2 + sigma_data**2)
+        s = self.conditioning.single_step(context.s_base, t)
+        r = edm_in(x_noisy, t, sigma_data)
         a, q = self.encoder(c, r, context.encoder_biases, mask)
         a = a + self.project_s(s)
         a = self.transformer(a, s, context.token_biases, context.token_mask)
         r_update = self.decoder(a, q, c, context.decoder_biases, mask)
-        scale = sigma_data**2 + t**2
-        return sigma_data**2 / scale * x_noisy + sigma_data * t / jnp.sqrt(scale) * r_update
+        return edm_out(x_noisy, r_update, t, sigma_data)
 
 
 def _rep_coords(features: AtlasFoldFeatures, coords: Float[Array, "N 3"]) -> Float[Array, "T 3"]:
