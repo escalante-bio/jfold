@@ -276,8 +276,8 @@ def autocast[M: eqx.Module](
     model: M,
     dtype: str | None = "bfloat16",
     *,
-    flash: bool = False,
-    cast_weights: bool = False,
+    flash: bool | None = None,
+    cast_weights: bool | None = None,
     diffusion: bool = False,
     confidence: bool = False,
     mosaic_gpu: bool = False,
@@ -292,11 +292,20 @@ def autocast[M: eqx.Module](
     With `flash`, triangle attention, `Attention` (including the diffusion transformer) and
     ESMC attention run with cuDNN's flash attention in bfloat16 (and `LocalAttention` runs in
     bfloat16). With `cast_weights`, linear weights in those parts are also stored in `dtype`
-    to halve their device memory. With `mosaic_gpu`, gated projections in `Transition`,
-    `SwiGLU` and `TriangleMultiplication` use fused Hopper (SM90) Pallas Mosaic GPU kernels
-    with automatic pure-JAX fallback on other devices or unaligned shapes. With `fp8`
-    (requires `mosaic_gpu=True` on Hopper), trunk `TriangleMultiplication`, `TriangleAttention`
-    QKVG, and `Transition` up-projections use row-wise × channel-wise `float8_e4m3fn`."""
+    to halve their device memory. With `mosaic_gpu`, gated projections, triangle attention,
+    and diffusion attention use fused Hopper (SM90) Pallas Mosaic GPU kernels with automatic
+    pure-JAX fallback on other devices or unaligned shapes. With `fp8` (implies `mosaic_gpu`),
+    trunk `TriangleMultiplication`, `TriangleAttention` QKVG, and `Transition` up-projections
+    use row-wise × channel-wise `float8_e4m3fn`.
+
+    When `mosaic_gpu` or `fp8` is enabled, `flash` and `cast_weights` default to True unless
+    explicitly set to False."""
+    if fp8:
+        mosaic_gpu = True
+    if flash is None:
+        flash = mosaic_gpu
+    if cast_weights is None:
+        cast_weights = mosaic_gpu
     cast = lambda p, use_fp8=False: _with_mosaic_gpu(
         _with_flash(with_compute_dtype(p, dtype, cast_weights=cast_weights), flash),
         mosaic_gpu,

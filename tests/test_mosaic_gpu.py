@@ -733,6 +733,8 @@ def test_fp8_trunk_kernels_and_autocast():
     att = Attention(lin(k[10], 256, 256), lin(k[11], 256, 256), lin(k[12], 256, 256), lin(k[13], 256, 256), lin(k[14], 256, 256), num_heads=8)
     ta = TriangleAttention(ln(256), lin(k[15], 256, 8), att)
     ta_bf = autocast(ta, "bfloat16", flash=True, cast_weights=True, mosaic_gpu=True, fp8=False)
-    ta_f8 = autocast(ta, "bfloat16", flash=True, cast_weights=True, mosaic_gpu=True, fp8=True)
+    # fp8=True implies mosaic_gpu=True, flash=True, cast_weights=True automatically
+    ta_f8 = autocast(ta, "bfloat16", fp8=True)
     assert ta_bf.fp8_qkvg is None and ta_f8.fp8_qkvg is not None
+    assert ta_f8.mosaic_gpu and ta_f8.flash and ta_f8.attention.linear_q.weight.dtype == jnp.bfloat16
     assert rel_err(eqx.filter_jit(ta_f8)(x, mask), eqx.filter_jit(ta_bf)(x, mask)) < 1.5e-1
