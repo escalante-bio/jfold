@@ -1935,6 +1935,227 @@ def _launch_tri_attn_qkvg_pinned(
     )(qkvg, bias_l2)
 
 
+def _launch_tri_attn_qkvg_streaming(
+    qkvg: jax.Array,
+    bias_l2: jax.Array,
+    *,
+    col_mode: bool,
+) -> jax.Array:
+    """Streaming-bias Hopper Mosaic GPU TriangleAttention reading Q/K/V/G directly from
+    `[A, B, 4, H, D]` for arbitrary `T` (multiple of 128, e.g. 640..1024+) and `D in {32, 64, 128}`."""
+    if col_mode:
+        seq_len, rows, _, num_heads, head_dim = qkvg.shape
+    else:
+        rows, seq_len, _, num_heads, head_dim = qkvg.shape
+    dtype = qkvg.dtype
+    block_q = 64
+    block_kv = 64
+    num_q_tiles = seq_len // (2 * block_q)
+    kv_steps = seq_len // block_kv
+    stages = 2
+    scale_log2e = (head_dim**-0.5) * _LOG2E
+
+    d_swizzle = plgpu.find_swizzle(min(64, head_dim) * jnp.dtype(dtype).itemsize * 8)
+    d_transforms = (
+        plgpu.TilingTransform((8, d_swizzle // jnp.dtype(dtype).itemsize)),
+        plgpu.SwizzleTransform(d_swizzle),
+    )
+    b_swizzle = plgpu.find_swizzle(block_kv * jnp.dtype(dtype).itemsize * 8)
+    b_transforms = (
+        plgpu.TilingTransform((8, b_swizzle // jnp.dtype(dtype).itemsize)),
+        plgpu.SwizzleTransform(b_swizzle),
+    )
+
+    def s_in(ref, r_idx, seq_s, part, h_idx):
+        return (
+            ref.at[seq_s, r_idx, part, h_idx] if col_mode else ref.at[r_idx, seq_s, part, h_idx]
+        )
+
+    def s_out(ref, r_idx, seq_s, h_idx):
+        return ref.at[seq_s, r_idx, h_idx] if col_mode else ref.at[r_idx, seq_s, h_idx]
+
+    def kernel(qkvg_ref, bias_ref, out_ref, scoped):
+        row = lax.axis_index("row")
+        head = lax.axis_index("head")
+        q_tile = lax.axis_index("q_tile")
+        wg_idx = lax.axis_index("wg")
+
+        qo_smem2, k_smem, v_smem, b_smem = scoped[0]
+        k_bar, v_bar, b_bar, q_bar = scoped[1]
+        k_cons, v_cons, b_cons = scoped[2]
+        sched_bar = scoped[3]
+
+        def sched():
+            plgpu.barrier_arrive(sched_bar)
+            plgpu.barrier_wait(sched_bar)
+
+        @pl.when(wg_idx < 2)
+        def _compute():
+            plgpu.set_max_registers(232, action="increase")
+            qo_smem = qo_smem2.at[wg_idx]
+            q_seq_base = q_tile * (2 * block_q) + wg_idx * block_q
+
+            plgpu.copy_gmem_to_smem(
+                s_in(qkvg_ref, row, pl.ds(q_seq_base, block_q), 0, head), qo_smem, q_bar.at[wg_idx]
+            )
+            plgpu.barrier_wait(q_bar.at[wg_idx])
+
+            m_i = plgpu.layout_cast(
+                jnp.full((block_q,), -jnp.inf, jnp.float32), plgpu.Layout.WGMMA.reduce(1)
+            )
+            l_i = plgpu.layout_cast(
+                jnp.full((block_q,), 0.0, jnp.float32), plgpu.Layout.WGMMA.reduce(1)
+            )
+            acc = plgpu.layout_cast(
+                jnp.full((block_q, head_dim), 0.0, jnp.float32), plgpu.Layout.WGMMA
+            )
+
+            plgpu.barrier_wait(k_bar.at[0])
+            plgpu.barrier_wait(b_bar.at[0])
+            pl.when(wg_idx == 1)(sched)
+
+            def kv_loop(kv_step, carry):
+                acc, m_i, l_i = carry
+                slot = lax.rem(kv_step, jnp.array(stages, kv_step.dtype))
+
+                def c_qk(acc_ref):
+                    plgpu.wgmma(acc_ref, qo_smem, k_smem.at[slot].transpose((1, 0)))
+                    sched()
+                    return acc_ref[...]
+
+                qk = pl.run_scoped(c_qk, plgpu.ACC((block_q, block_kv), jnp.float32))
+                plgpu.barrier_arrive(k_cons.at[slot])
+
+                b_val = b_smem[slot, wg_idx].astype(jnp.float32)
+                plgpu.barrier_arrive(b_cons.at[slot])
+                qk = qk * scale_log2e + b_val
+
+                m_ij = jnp.maximum(m_i, qk.max(axis=1))
+                alpha = jnp.exp2(m_i - m_ij)
+                m_i = m_ij
+                p = jnp.exp2(qk - lax.broadcast_in_dim(m_ij, qk.shape, [0]))
+                acc = acc * lax.broadcast_in_dim(alpha, acc.shape, [0])
+                l_i = l_i * alpha + p.sum(axis=1)
+                p16 = p.astype(dtype)
+
+                acc, l_i, m_i, p16 = lax.optimization_barrier((acc, l_i, m_i, p16))
+                plgpu.barrier_arrive(sched_bar)
+                plgpu.barrier_wait(v_bar.at[slot])
+                plgpu.barrier_wait(sched_bar)
+
+                def c_pv(acc_ref):
+                    plgpu.wgmma(acc_ref, p16, v_smem.at[slot])
+                    next_step = kv_step + 1
+                    next_slot = lax.rem(next_step, jnp.array(stages, kv_step.dtype))
+
+                    @pl.when(next_step < kv_steps)
+                    def _w():
+                        plgpu.barrier_wait(k_bar.at[next_slot])
+                        plgpu.barrier_wait(b_bar.at[next_slot])
+
+                acc = pl.run_state(c_pv)(plgpu.ACC.init(acc))
+                plgpu.barrier_arrive(v_cons.at[slot])
+                return acc, m_i, l_i
+
+            acc, m_i, l_i = lax.fori_loop(0, kv_steps, kv_loop, (acc, m_i, l_i))
+            pl.when(wg_idx == 0)(sched)
+
+            plgpu.copy_gmem_to_smem(
+                s_in(qkvg_ref, row, pl.ds(q_seq_base, block_q), 3, head), qo_smem, q_bar.at[wg_idx]
+            )
+            acc = acc / lax.broadcast_in_dim(l_i, (block_q, head_dim), [0])
+            plgpu.barrier_wait(q_bar.at[wg_idx])
+            acc = acc * jax.nn.sigmoid(qo_smem[...].astype(jnp.float32))
+            qo_smem[...] = acc.astype(dtype)
+            plgpu.commit_smem()
+            plgpu.copy_smem_to_gmem(qo_smem, s_out(out_ref, row, pl.ds(q_seq_base, block_q), head))
+            plgpu.wait_smem_to_gmem(0)
+
+        @pl.when(wg_idx == 2)
+        def _mem():
+            plgpu.set_max_registers(40, action="decrease")
+            q_base0 = q_tile * (2 * block_q)
+            q_base1 = q_base0 + block_q
+            for i in range(stages):
+                kv_s = pl.ds(i * block_kv, block_kv)
+                plgpu.copy_gmem_to_smem(s_in(qkvg_ref, row, kv_s, 1, head), k_smem.at[i], k_bar.at[i])
+                plgpu.copy_gmem_to_smem(
+                    bias_ref.at[head, pl.ds(q_base0, block_q), kv_s], b_smem.at[i, 0], b_bar.at[i]
+                )
+                plgpu.copy_gmem_to_smem(
+                    bias_ref.at[head, pl.ds(q_base1, block_q), kv_s], b_smem.at[i, 1], b_bar.at[i]
+                )
+                plgpu.copy_gmem_to_smem(s_in(qkvg_ref, row, kv_s, 2, head), v_smem.at[i], v_bar.at[i])
+
+            @pl.loop(0, kv_steps - stages)
+            def _kv(kv_step):
+                tma_step = kv_step + stages
+                slot = lax.rem(kv_step, jnp.array(stages, kv_step.dtype))
+                kv_s = pl.ds(tma_step * block_kv, block_kv)
+                plgpu.barrier_wait(k_cons.at[slot])
+                plgpu.copy_gmem_to_smem(
+                    s_in(qkvg_ref, row, kv_s, 1, head), k_smem.at[slot], k_bar.at[slot]
+                )
+                plgpu.barrier_wait(b_cons.at[slot])
+                plgpu.copy_gmem_to_smem(
+                    bias_ref.at[head, pl.ds(q_base0, block_q), kv_s],
+                    b_smem.at[slot, 0],
+                    b_bar.at[slot],
+                )
+                plgpu.copy_gmem_to_smem(
+                    bias_ref.at[head, pl.ds(q_base1, block_q), kv_s],
+                    b_smem.at[slot, 1],
+                    b_bar.at[slot],
+                )
+                plgpu.barrier_wait(v_cons.at[slot])
+                plgpu.copy_gmem_to_smem(
+                    s_in(qkvg_ref, row, kv_s, 2, head), v_smem.at[slot], v_bar.at[slot]
+                )
+
+    def entry(qkvg_ref, bias_ref, out_ref):
+        compute_wgs = 2
+        pl.run_scoped(
+            lambda *args: kernel(qkvg_ref, bias_ref, out_ref, args),
+            [
+                plgpu.SMEM((compute_wgs, block_q, head_dim), dtype, transforms=d_transforms),
+                plgpu.SMEM((stages, block_kv, head_dim), dtype, transforms=d_transforms),
+                plgpu.SMEM((stages, block_kv, head_dim), dtype, transforms=d_transforms),
+                plgpu.SMEM(
+                    (stages, compute_wgs, block_q, block_kv), dtype, transforms=b_transforms
+                ),
+            ],
+            (
+                plgpu.Barrier(num_barriers=stages),
+                plgpu.Barrier(num_barriers=stages),
+                plgpu.Barrier(num_arrivals=2, num_barriers=stages),
+                plgpu.Barrier(num_barriers=compute_wgs),
+            ),
+            (
+                plgpu.Barrier(num_arrivals=compute_wgs, num_barriers=stages),
+                plgpu.Barrier(num_arrivals=compute_wgs, num_barriers=stages),
+                plgpu.Barrier(num_arrivals=compute_wgs, num_barriers=stages),
+            ),
+            plgpu.Barrier(num_arrivals=compute_wgs),
+            collective_axes="wg",
+        )
+
+    out_shape = (
+        (seq_len, rows, num_heads, head_dim)
+        if col_mode
+        else (rows, seq_len, num_heads, head_dim)
+    )
+    # Put `row` innermost so concurrent CTAs on SMs share the same `bias[head, q_tile]` in L2.
+    return plgpu.kernel(
+        entry,
+        out_type=jax.ShapeDtypeStruct(out_shape, dtype),
+        grid=(rows, num_q_tiles, num_heads),
+        grid_names=("row", "q_tile", "head"),
+        num_threads=3,
+        thread_name="wg",
+        compiler_params=plgpu.CompilerParams(approx_math=True),
+    )(qkvg, bias_l2)
+
+
 def _launch_mgpu_tri_attn_qkvg(
     qkvg: Float[Array, "A B 4 H D"],
     bias: Float[Array, "H T T"],
@@ -1948,23 +2169,13 @@ def _launch_mgpu_tri_attn_qkvg(
     rows = qkvg.shape[row_axis]
     num_heads, head_dim = qkvg.shape[3], qkvg.shape[4]
 
-    seq_pad = -seq_len % _TRI_ATTN_SEQ_ALIGN
-    t_pad = seq_len + seq_pad
-    use_pinned = (t_pad in (128, 256, 384, 512) and head_dim == 32) or (
-        t_pad == 128 and head_dim == 64
-    )
-    if not use_pinned:
-        b_nat = (bias.astype(jnp.float32) * (1.0 / _LOG2E)).astype(bias.dtype) if bias_is_log2e else bias
-        return _launch_mgpu_tri_attn(
-            qkvg[:, :, 0], qkvg[:, :, 1], qkvg[:, :, 2], qkvg[:, :, 3], b_nat, col_mode=col_mode
-        )
-
     bias_l2 = (
         bias
         if bias_is_log2e
         else (jnp.maximum(bias.astype(jnp.float32), -1e9) * _LOG2E).astype(jnp.bfloat16)
     )
-
+    seq_pad = -seq_len % _TRI_ATTN_SEQ_ALIGN
+    t_pad = seq_len + seq_pad
     if seq_pad:
         pad_seq = (
             [(0, seq_pad), (0, 0), (0, 0), (0, 0), (0, 0)]
@@ -1977,22 +2188,29 @@ def _launch_mgpu_tri_attn_qkvg(
             bias_l2, [(0, 0), (0, 0), (0, seq_pad)], constant_values=jnp.bfloat16(-1e9)
         )
 
-    num_q_tiles = 1 if t_pad == 256 else t_pad // 128
-    target_ctas = max(256, 2 * _num_sms())
-    raw_rpc = max(2, min(16, (num_heads * num_q_tiles * rows) // target_ctas))
-    rpc = max(2, min(16, 1 << (raw_rpc.bit_length() - 1)))
-    row_pad = -rows % rpc
-    if row_pad:
-        pad_r = (
-            [(0, 0), (0, row_pad), (0, 0), (0, 0), (0, 0)]
-            if col_mode
-            else [(0, row_pad), (0, 0), (0, 0), (0, 0), (0, 0)]
-        )
-        qkvg = jnp.pad(qkvg, pad_r)
+    use_pinned = (t_pad in (128, 256, 384, 512) and head_dim == 32) or (
+        t_pad == 128 and head_dim == 64
+    )
+    if use_pinned:
+        num_q_tiles = 1 if t_pad == 256 else t_pad // 128
+        target_ctas = max(256, 2 * _num_sms())
+        raw_rpc = max(2, min(16, (num_heads * num_q_tiles * rows) // target_ctas))
+        rpc = max(2, min(16, 1 << (raw_rpc.bit_length() - 1)))
+        row_pad = -rows % rpc
+        if row_pad:
+            pad_r = (
+                [(0, 0), (0, row_pad), (0, 0), (0, 0), (0, 0)]
+                if col_mode
+                else [(0, row_pad), (0, 0), (0, 0), (0, 0), (0, 0)]
+            )
+            qkvg = jnp.pad(qkvg, pad_r)
 
-    out = _launch_tri_attn_qkvg_pinned(qkvg, bias_l2, col_mode=col_mode, rows_per_cta=rpc)
-    if row_pad:
-        out = out[:, :rows] if col_mode else out[:rows]
+        out = _launch_tri_attn_qkvg_pinned(qkvg, bias_l2, col_mode=col_mode, rows_per_cta=rpc)
+        if row_pad:
+            out = out[:, :rows] if col_mode else out[:rows]
+    else:
+        out = _launch_tri_attn_qkvg_streaming(qkvg, bias_l2, col_mode=col_mode)
+
     if seq_pad:
         out = out[:seq_len] if col_mode else out[:, :seq_len]
     return out

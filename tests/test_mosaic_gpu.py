@@ -473,6 +473,54 @@ def test_triangle_attention_qkvg_matches_reference(col_mode):
 
 
 @needs_hopper
+@pytest.mark.parametrize("col_mode", [False, True], ids=["row", "col"])
+@pytest.mark.parametrize(
+    "rows,seq_len,head_dim",
+    [(64, 640, 32), (64, 256, 64)],
+    ids=["t640_d32", "t256_d64"],
+)
+def test_triangle_attention_qkvg_streaming_matches_reference(col_mode, rows, seq_len, head_dim):
+    """Check streaming-bias fused-QKVG `triangle_attention_qkvg` (T > 512 and D=64) + bias_is_log2e."""
+    import math
+
+    k = jax.random.split(jax.random.key(29), 3)
+    heads = 4
+    shape = (seq_len, rows, 4, heads, head_dim) if col_mode else (rows, seq_len, 4, heads, head_dim)
+    qkvg = jax.random.normal(k[0], shape, jnp.bfloat16)
+    bias = jax.random.normal(k[1], (heads, seq_len, seq_len), jnp.bfloat16)
+    bias_l2 = (bias.astype(jnp.float32) * math.log2(math.e)).astype(jnp.bfloat16)
+
+    assert can_use_mgpu_tri_attn_qkvg(qkvg, bias, col_mode=col_mode)
+    ref = jax.jit(lambda x, b: triangle_attention_qkvg(x, b, col_mode=col_mode, use_mosaic_gpu=False))(
+        qkvg, bias
+    )
+    got = jax.jit(lambda x, b: triangle_attention_qkvg(x, b, col_mode=col_mode, use_mosaic_gpu=True))(
+        qkvg, bias
+    )
+    got_l2 = jax.jit(
+        lambda x, b: triangle_attention_qkvg(
+            x, b, col_mode=col_mode, bias_is_log2e=True, use_mosaic_gpu=True
+        )
+    )(qkvg, bias_l2)
+    assert got.shape == ref.shape and got.dtype == jnp.bfloat16
+    assert_finite(got)
+    assert_finite(got_l2)
+    assert rel_err(got, ref) < 2e-2
+    assert rel_err(got_l2, ref) < 2e-2
+
+    g = jax.jit(
+        jax.grad(
+            lambda x: triangle_attention_qkvg(
+                x, bias_l2, col_mode=col_mode, bias_is_log2e=True, use_mosaic_gpu=True
+            )
+            .astype(jnp.float32)
+            .sum()
+        )
+    )(qkvg)
+    assert_finite(g)
+
+
+@needs_hopper
 @pytest.mark.parametrize("with_affine", [True, False], ids=["affine", "no-affine"])
 @pytest.mark.parametrize("channels", [128, 512], ids=["c128", "c512"])
 def test_triton_layer_norm_matches_reference(with_affine, channels):
