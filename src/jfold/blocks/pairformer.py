@@ -3,6 +3,7 @@
 
 import abc
 import dataclasses
+import math
 
 import equinox as eqx
 import jax
@@ -17,6 +18,7 @@ from jfold.nn import (
     Linear,
     PairBias,
     Transition,
+    fuse_linears,
     scan_layers,
     split_key,
 )
@@ -37,15 +39,67 @@ class TriangleMultiplication(eqx.Module):
     linear_out: Linear
     linear_out_g: Linear
     outgoing: bool = eqx.field(static=True)
+    mosaic_gpu: bool = eqx.field(static=True, default=False)
 
     def __call__(
-        self, z: Float[Array, "T T Cz"], pair_mask: Bool[Array, "T T"]
+        self,
+        z: Float[Array, "T T Cz"],
+        pair_mask: Bool[Array, "T T"],
+        *,
+        residual: Float[Array, "T T Cz"] | None = None,
     ) -> Float[Array, "T T Cz"]:
         z = self.norm_in(z)
+        if self.mosaic_gpu and self.linear_p.compute_dtype == "bfloat16":
+            from jfold.mosaic_gpu import can_use_mgpu, gated_projection
+
+            z_bf16 = z.astype(jnp.bfloat16)
+            if can_use_mgpu(z_bf16, self.linear_p.weight, self.linear_g.weight):
+                ab_cm = gated_projection(
+                    z_bf16,
+                    self.linear_p.weight,
+                    self.linear_g.weight,
+                    ba=self.linear_p.bias,
+                    bb=self.linear_g.bias,
+                    mask=pair_mask,
+                    mode="sigmoid",
+                    channel_major=True,
+                )
+                a_cm, b_cm = ab_cm.reshape(2, -1, *z.shape[:2])
+                x = jnp.moveaxis(
+                    jnp.einsum("cik,cjk->cij" if self.outgoing else "cki,ckj->cij", a_cm, b_cm),
+                    0,
+                    -1,
+                )
+            else:
+                ab = gated_projection(
+                    z_bf16,
+                    self.linear_p.weight,
+                    self.linear_g.weight,
+                    ba=self.linear_p.bias,
+                    bb=self.linear_g.bias,
+                    mask=pair_mask,
+                    mode="sigmoid",
+                )
+                a, b = jnp.split(ab, 2, axis=-1)
+                x = jnp.einsum("ikc,jkc->ijc" if self.outgoing else "kic,kjc->ijc", a, b)
+            x_norm = self.norm_out(x).astype(jnp.bfloat16)
+            fused_res = residual if (residual is not None and residual.dtype == jnp.bfloat16) else None
+            out = gated_projection(
+                x_norm,
+                self.linear_out.weight,
+                self.linear_out_g.weight,
+                xb=z_bf16,
+                ba=self.linear_out.bias,
+                bb=self.linear_out_g.bias,
+                residual=fused_res,
+                mode="sigmoid",
+            )
+            return out if (residual is None or fused_res is not None) else residual + out
         ab = self.linear_p(z) * jax.nn.sigmoid(self.linear_g(z)) * pair_mask[..., None]
         a, b = jnp.split(ab, 2, axis=-1)
         x = jnp.einsum("ikc,jkc->ijc" if self.outgoing else "kic,kjc->ijc", a, b)
-        return self.linear_out(self.norm_out(x)) * jax.nn.sigmoid(self.linear_out_g(z))
+        out = self.linear_out(self.norm_out(x)) * jax.nn.sigmoid(self.linear_out_g(z))
+        return out if residual is None else residual + out
 
 
 class TriangleAttention(eqx.Module):
@@ -58,14 +112,88 @@ class TriangleAttention(eqx.Module):
     attention: Attention
     chunk_size: int | None = eqx.field(default=None, static=True)
     flash: bool = eqx.field(default=False, static=True)
+    mosaic_gpu: bool = eqx.field(default=False, static=True)
+    fused_qkvg: Linear | None = None
+    bias_log2e: Linear | None = None
 
     def __call__(
-        self, z: Float[Array, "T T Cz"], pair_mask: Bool[Array, "T T"]
+        self,
+        z: Float[Array, "T T Cz"],
+        pair_mask: Bool[Array, "T T"],
+        *,
+        transpose: bool = False,
+        qkvg: Linear | None = None,
     ) -> Float[Array, "T T Cz"]:
+        if (
+            self.flash
+            and self.mosaic_gpu
+            and self.attention.linear_q.compute_dtype == "bfloat16"
+            and self.attention.linear_g is not None
+        ):
+            from jfold.mosaic_gpu import (
+                can_use_mgpu_tri_attn,
+                can_use_mgpu_tri_attn_qkvg,
+                triangle_attention,
+                triangle_attention_qkvg,
+            )
+
+            zn = self.norm(z)
+            qkvg_lin = self.fused_qkvg if qkvg is None else qkvg
+            if qkvg_lin is not None:
+                qkvg_h = (
+                    qkvg_lin(zn)
+                    .astype(jnp.bfloat16)
+                    .reshape(*zn.shape[:2], 4, self.attention.num_heads, -1)
+                )
+                use_log2e = self.bias_log2e is not None
+                bias_lin = self.bias_log2e if use_log2e else self.linear_bias
+                bias_raw = bias_lin(zn)
+                bias = (
+                    jnp.transpose(bias_raw, (2, 1, 0))
+                    if transpose
+                    else jnp.moveaxis(bias_raw, -1, 0)
+                ).astype(jnp.bfloat16)
+                min_bias = (
+                    jnp.bfloat16(-1e9 * math.log2(math.e))
+                    if use_log2e
+                    else jnp.finfo(jnp.bfloat16).min / 2
+                )
+                bias = jnp.where(pair_mask.any(1 if transpose else 0), bias, min_bias)
+                if can_use_mgpu_tri_attn_qkvg(qkvg_h, bias, col_mode=transpose):
+                    o = triangle_attention_qkvg(
+                        qkvg_h, bias, col_mode=transpose, bias_is_log2e=use_log2e
+                    )
+                    return self.attention.linear_o(o.reshape(*o.shape[:-2], -1))
+            bias_raw = self.linear_bias(zn)
+            bias = (
+                jnp.transpose(bias_raw, (2, 1, 0))
+                if transpose
+                else jnp.moveaxis(bias_raw, -1, 0)
+            ).astype(jnp.bfloat16)
+            min_bias = jnp.finfo(jnp.bfloat16).min / 2
+            bias = jnp.where(pair_mask.any(1 if transpose else 0), bias, min_bias)
+            if transpose:
+                heads = self.attention._heads
+                q_h, k_h, v_h, g_h = (
+                    heads(f(zn)).astype(jnp.bfloat16)
+                    for f in (
+                        self.attention.linear_q,
+                        self.attention.linear_k,
+                        self.attention.linear_v,
+                        self.attention.linear_g,
+                    )
+                )
+                if can_use_mgpu_tri_attn(q_h, k_h, v_h, g_h, bias, col_mode=True):
+                    o = triangle_attention(q_h, k_h, v_h, g_h, bias, col_mode=True)
+                    return self.attention.linear_o(o.reshape(*o.shape[:-2], -1))
+                return jnp.swapaxes(self(jnp.swapaxes(z, 0, 1), pair_mask.T), 0, 1)
+            return _flash_rows(self.attention, zn, bias, pair_mask, mosaic_gpu=True)
+        if transpose:
+            return jnp.swapaxes(self(jnp.swapaxes(z, 0, 1), pair_mask.T), 0, 1)
         z = self.norm(z)
         bias = jnp.moveaxis(self.linear_bias(z), -1, 0)  # [heads, T, T], shared by all rows
         if self.flash:
-            return _flash_rows(self.attention, z, bias, pair_mask)
+            return _flash_rows(self.attention, z, bias, pair_mask, mosaic_gpu=self.mosaic_gpu)
         if self.chunk_size is None:
             return jax.vmap(lambda row, m: self.attention(row, row, bias, m))(z, pair_mask)
         num_rows = z.shape[0]
@@ -99,9 +227,12 @@ def _flash_rows(
     rows: Float[Array, "R T Cz"],
     bias: Float[Array, "heads T T"],
     mask: Bool[Array, "R T"],
+    *,
+    mosaic_gpu: bool = False,
 ) -> Float[Array, "R T Cz"]:
-    """Attend every row at once with cuDNN's flash attention in bfloat16, so the
-    `[R, heads, T, T]` logits are never stored.
+    """Attend every row at once with cuDNN's flash attention (or Hopper Mosaic GPU fused
+    triangle attention when `mosaic_gpu` is True) in bfloat16, so the `[R, heads, T, T]`
+    logits are never stored.
 
     The pair mask is the outer product of the token mask, so a key is real for every real
     row or for none. The key mask therefore goes into the one bias shared by all rows; a
@@ -109,17 +240,43 @@ def _flash_rows(
     padded tokens then attend to the real keys, which keeps them finite. The token axis is
     padded to a multiple of `FLASH_ALIGN`, with those keys masked the same way."""
     num = rows.shape[1]
-    padding = -num % FLASH_ALIGN
     heads = attention._heads
-    bf16 = lambda x: jnp.pad(x.astype(jnp.bfloat16), [(0, 0), (0, padding), (0, 0), (0, 0)])
-    q, k, v = (
-        bf16(heads(f(rows))) for f in (attention.linear_q, attention.linear_k, attention.linear_v)
-    )
-    keys = jnp.pad(mask.any(0), (0, padding))
-    bias = jnp.pad(bias.astype(jnp.bfloat16), [(0, 0), (0, padding), (0, padding)])
-    bias = jnp.where(keys, bias, jnp.finfo(jnp.bfloat16).min / 2)[None]
-    o = _cudnn_attention(q, k, v, bias)[:, :num]
-    o = o * heads(jax.nn.sigmoid(attention.linear_g(rows)))
+    min_bias = jnp.finfo(jnp.bfloat16).min / 2
+    if mosaic_gpu and attention.linear_q.compute_dtype == "bfloat16":
+        from jfold.mosaic_gpu import can_use_mgpu_tri_attn, triangle_attention
+
+        q_h, k_h, v_h, g_h = (
+            heads(f(rows)).astype(jnp.bfloat16)
+            for f in (
+                attention.linear_q,
+                attention.linear_k,
+                attention.linear_v,
+                attention.linear_g,
+            )
+        )
+        bias_m = jnp.where(mask.any(0), bias.astype(jnp.bfloat16), min_bias)
+        if can_use_mgpu_tri_attn(q_h, k_h, v_h, g_h, bias_m, col_mode=False):
+            o = triangle_attention(q_h, k_h, v_h, g_h, bias_m, col_mode=False)
+            return attention.linear_o(o.reshape(*o.shape[:-2], -1))
+    padding = -num % FLASH_ALIGN
+    if padding:
+        bf16 = lambda x: jnp.pad(x.astype(jnp.bfloat16), [(0, 0), (0, padding), (0, 0), (0, 0)])
+        q_h, k_h, v_h = (
+            bf16(heads(f(rows)))
+            for f in (attention.linear_q, attention.linear_k, attention.linear_v)
+        )
+        keys = jnp.pad(mask.any(0), (0, padding))
+        bias_p = jnp.pad(bias.astype(jnp.bfloat16), [(0, 0), (0, padding), (0, padding)])
+        bias_p = jnp.where(keys, bias_p, min_bias)[None]
+        o = _cudnn_attention(q_h, k_h, v_h, bias_p)[:, :num]
+    else:
+        q_h, k_h, v_h = (
+            heads(f(rows)).astype(jnp.bfloat16)
+            for f in (attention.linear_q, attention.linear_k, attention.linear_v)
+        )
+        bias_p = jnp.where(mask.any(0), bias.astype(jnp.bfloat16), min_bias)[None]
+        o = _cudnn_attention(q_h, k_h, v_h, bias_p)
+    o = o * heads(jax.nn.sigmoid(attention.linear_g(rows))).astype(o.dtype)
     return attention.linear_o(o.reshape(*o.shape[:-2], -1))
 
 
@@ -257,6 +414,10 @@ class SingleUpdate(eqx.Module):
         return self.post_norm(s)
 
 
+def _no_dropout(dropout: Dropout | Identity) -> bool:
+    return isinstance(dropout, Identity) or bool(dropout.inference) or dropout.rate == 0
+
+
 class PairformerLayer(eqx.Module):
     """One Pairformer block (AF3 Algorithm 17), which returns the single unchanged if
     `single` is None."""
@@ -278,14 +439,25 @@ class PairformerLayer(eqx.Module):
         bias: Float[Array, "heads T T"] | None = None,
         *,
         key: PRNGKeyArray | None = None,
+        qkvg_start: Linear | None = None,
+        qkvg_end: Linear | None = None,
     ) -> tuple[Float[Array, "T Cs"] | None, Float[Array, "T T Cz"]]:
         k1, k2, k3, k4 = split_key(key, 4)
         pair_mask = _pair_mask(mask)
-        z = z + self.dropout_row(self.tri_mul_out(z, pair_mask), key=k1)
-        z = z + self.dropout_row(self.tri_mul_in(z, pair_mask), key=k2)
-        z = z + self.dropout_row(self.tri_att_start(z, pair_mask), key=k3)
-        end = jnp.swapaxes(self.tri_att_end(jnp.swapaxes(z, 0, 1), pair_mask.T), 0, 1)
-        z = z + self.dropout_column(end, key=k4)
+        if _no_dropout(self.dropout_row):
+            z = self.tri_mul_out(z, pair_mask, residual=z)
+            z = self.tri_mul_in(z, pair_mask, residual=z)
+            z = z + self.tri_att_start(z, pair_mask, qkvg=qkvg_start)
+        else:
+            z = z + self.dropout_row(self.tri_mul_out(z, pair_mask), key=k1)
+            z = z + self.dropout_row(self.tri_mul_in(z, pair_mask), key=k2)
+            z = z + self.dropout_row(self.tri_att_start(z, pair_mask, qkvg=qkvg_start), key=k3)
+        if _no_dropout(self.dropout_column):
+            z = z + self.tri_att_end(z, pair_mask, transpose=True, qkvg=qkvg_end)
+        else:
+            z = z + self.dropout_column(
+                self.tri_att_end(z, pair_mask, transpose=True, qkvg=qkvg_end), key=k4
+            )
         z = z + self.transition_z(z)
         return (s if self.single is None else self.single(s, z, mask, bias)), z
 
@@ -310,8 +482,12 @@ class PairMixerLayer(eqx.Module):
     ) -> tuple[Float[Array, "T Cs"] | None, Float[Array, "T T Cz"]]:
         k1, k2 = split_key(key)
         pair_mask = _pair_mask(mask)
-        z = z + self.dropout_row(self.tri_mul_out(z, pair_mask), key=k1)
-        z = z + self.dropout_row(self.tri_mul_in(z, pair_mask), key=k2)
+        if _no_dropout(self.dropout_row):
+            z = self.tri_mul_out(z, pair_mask, residual=z)
+            z = self.tri_mul_in(z, pair_mask, residual=z)
+        else:
+            z = z + self.dropout_row(self.tri_mul_out(z, pair_mask), key=k1)
+            z = z + self.dropout_row(self.tri_mul_in(z, pair_mask), key=k2)
         z = z + self.transition_z(z)
         return (s if self.single is None else self.single(s, z, mask, bias)), z
 
@@ -344,7 +520,53 @@ class PairformerStack(AbstractPairformer):
         *,
         key: PRNGKeyArray | None = None,
     ) -> tuple[Float[Array, "T Cs"] | None, Float[Array, "T T Cz"]]:
+        num_layers = self.layers.tri_mul_out.linear_p.weight.shape[0]
+        if isinstance(self.layers, PairformerLayer):
+            ta_s, ta_e = self.layers.tri_att_start, self.layers.tri_att_end
+            att_s, att_e = ta_s.attention, ta_e.attention
+            if (
+                ta_s.flash
+                and ta_s.mosaic_gpu
+                and ta_e.flash
+                and ta_e.mosaic_gpu
+                and att_s.linear_g is not None
+                and att_e.linear_g is not None
+                and att_s.linear_q.compute_dtype == "bfloat16"
+                and att_e.linear_q.compute_dtype == "bfloat16"
+                and z.shape[0] >= 64
+            ):
+                from jfold.mosaic_gpu import is_supported
+
+                hd_s = att_s.linear_q.weight.shape[-2] // att_s.num_heads
+                hd_e = att_e.linear_q.weight.shape[-2] // att_e.num_heads
+                if is_supported() and hd_s in (32, 64, 128) and hd_e in (32, 64, 128):
+                    unroll = min(num_layers, 8)
+                    if ta_s.fused_qkvg is not None and ta_e.fused_qkvg is not None:
+
+                        def step_prefused(layer, carry, k):
+                            return layer(*carry, mask, bias, key=k)
+
+                        return scan_layers(
+                            step_prefused, (s, z), self.layers, key=key, unroll=unroll
+                        )
+
+                    qkvg_s = fuse_linears(
+                        att_s.linear_q, att_s.linear_k, att_s.linear_v, att_s.linear_g
+                    )
+                    qkvg_e = fuse_linears(
+                        att_e.linear_q, att_e.linear_k, att_e.linear_v, att_e.linear_g
+                    )
+
+                    def step_fused(item, carry, k):
+                        layer, qs, qe = item
+                        return layer(*carry, mask, bias, key=k, qkvg_start=qs, qkvg_end=qe)
+
+                    return scan_layers(
+                        step_fused, (s, z), (self.layers, qkvg_s, qkvg_e), key=key, unroll=unroll
+                    )
+
         def step(layer, carry, k):
             return layer(*carry, mask, bias, key=k)
 
-        return scan_layers(step, (s, z), self.layers, key=key)
+        unroll = min(num_layers, 8) if self.layers.tri_mul_out.mosaic_gpu else 1
+        return scan_layers(step, (s, z), self.layers, key=key, unroll=unroll)

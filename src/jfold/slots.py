@@ -110,9 +110,14 @@ class AbstractDiffusionModule[F](eqx.Module):
     ) -> Float[Array, "N 3"]:
         """Return the denoised positions at noise level `t`."""
 
-    def _autocast(self, cast):
-        """Apply `cast` to any trunk-precision submodules (none for plain denoisers)."""
-        return self
+    def step_conditioning(self, context: eqx.Module, t_hats: Float[Array, " S"]):
+        """Optional precomputed per-step conditioning inputs for `t_hats`, or None."""
+        del context, t_hats
+
+    def _autocast(self, cast, *, diffusion: bool = False):
+        """Apply `cast` to trunk-precision submodules, and to the denoiser itself if
+        `diffusion` is True."""
+        return cast(self) if diffusion else self
 
 
 class AbstractConfidenceModule[F](eqx.Module):
@@ -128,3 +133,7 @@ class AbstractConfidenceModule[F](eqx.Module):
         *,
         key: PRNGKeyArray | None = None,
     ) -> ConfidenceLogits: ...
+
+    def _autocast(self, cast):
+        """Apply `cast` to the heavy stack while keeping final logit readouts in float32."""
+        return cast(self)

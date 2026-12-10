@@ -170,31 +170,59 @@ class StructuralDiffusion(AbstractDiffusionModule[Features]):
         if self.refiner is not None:
             # The context is built without a key, so a refiner with dropout enabled raises
             # an error instead of reusing one dropout mask every time.
-            s, z = self.refiner(s, z, tokens.mask, bias[None])
+            m_len = s.shape[0]
+            pad = -m_len % 64 if (self.refiner.layers.tri_mul_out.mosaic_gpu and m_len >= 64) else 0
+            if pad:
+                s_p, z_p = self.refiner(
+                    jnp.pad(s, [(0, pad), (0, 0)]),
+                    jnp.pad(z, [(0, pad), (0, pad), (0, 0)]),
+                    jnp.pad(tokens.mask, [(0, pad)]),
+                    jnp.pad(bias, [(0, pad), (0, pad)])[None],
+                )
+                s, z = s_p[:m_len], z_p[:m_len, :m_len]
+            else:
+                s, z = self.refiner(s, z, tokens.mask, bias[None])
         return s_inputs, TrunkState(s=s, z=z), bias
 
     def prepare(
         self, features: Features, inputs: TrunkInputs, state: TrunkState
     ) -> DiffusionContext:
         tokens = features.extras
-        s_inputs, state, bias = to_float32(self.structural_trunk(features, inputs, state))
-        context = self.diffusion.context(
-            tokens.atoms, s_inputs, state.s, state.z, tokens.relative_positions, tokens.mask
+        s_inputs, state, bias = self.structural_trunk(features, inputs, state)
+        if self.diffusion.conditioning.linear_z.compute_dtype == "bfloat16":
+            s_inputs, s, bias = to_float32((s_inputs, state.s, bias))
+            z = state.z
+        else:
+            s_inputs, state, bias = to_float32((s_inputs, state, bias))
+            s, z = state.s, state.z
+        return self.diffusion.context(
+            tokens.atoms,
+            s_inputs,
+            s,
+            z,
+            tokens.relative_positions,
+            tokens.mask,
+            extra_token_bias=bias[None, None],
         )
-        return eqx.tree_at(
-            lambda c: c.token_biases, context, context.token_biases + bias[None, None]
-        )
+
+    def step_conditioning(self, context: DiffusionContext, t_hats: Float[Array, " S"]):
+        return self.diffusion.step_conditioning(context, t_hats)
 
     def __call__(
-        self, context: DiffusionContext, x_noisy: Float[Array, "N 3"], t: Float[Array, ""]
+        self,
+        context: DiffusionContext,
+        x_noisy: Float[Array, "N 3"],
+        t: Float[Array, ""],
+        step_cond=None,
     ) -> Float[Array, "N 3"]:
-        return self.diffusion(context, x_noisy, t)
+        return self.diffusion(context, x_noisy, t, step_cond)
 
-    def _autocast(self, cast):
+    def _autocast(self, cast, *, diffusion: bool = False):
         return dataclasses.replace(
             self,
             expander=cast(self.expander),
             refiner=None if self.refiner is None else cast(self.refiner),
+            diffusion=self.diffusion._autocast(cast, diffusion=diffusion),
         )
 
 
@@ -239,8 +267,20 @@ def autocast[M: eqx.Module](
     *,
     flash: bool = False,
     cast_weights: bool = False,
+    diffusion: bool = False,
+    confidence: bool = False,
+    mosaic_gpu: bool = False,
 ) -> M:
     """Alias for `jfold.model.autocast` on an OpenDDE model: computes linear layers of the
     trunk and the structural token expander and refiner in `dtype`, keeping the input
-    embedder, diffusion denoiser and confidence head in float32."""
-    return _autocast(model, dtype, flash=flash, cast_weights=cast_weights)
+    embedder in float32 (and the diffusion denoiser / confidence head unless `diffusion` /
+    `confidence` are True)."""
+    return _autocast(
+        model,
+        dtype,
+        flash=flash,
+        cast_weights=cast_weights,
+        diffusion=diffusion,
+        confidence=confidence,
+        mosaic_gpu=mosaic_gpu,
+    )

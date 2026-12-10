@@ -2,6 +2,7 @@
 ESMC language model, the confidence head's row pooling and the Parcae recurrence around the
 pair trunk. The trunk only updates the pair, so its state keeps `s_inputs` as the single."""
 
+import dataclasses
 import math
 
 import equinox as eqx
@@ -19,7 +20,7 @@ from jfold.blocks.confidence import (
     pairwise_distances,
 )
 from jfold.blocks.denoiser import DiffusionConditioning, edm_in, edm_out
-from jfold.blocks.diffusion import DiffusionTransformer
+from jfold.blocks.diffusion import DiffusionTransformer, PreparedLayer
 from jfold.blocks.inputs import probabilities, relative_position_features
 from jfold.blocks.msa import MSAModule, outer_product_sum
 from jfold.blocks.pairformer import FLASH_ALIGN, PairformerStack
@@ -33,8 +34,10 @@ from jfold.nn import (
     SinglesToPair,
     SwiGLU,
     Transition,
+    fuse_linears,
     keep_dtypes,
     scan_layers,
+    split_fused,
     split_key,
     to_float32,
 )
@@ -143,6 +146,16 @@ class SlidingWindowAttention(eqx.Module):
     num_heads: int = eqx.field(static=True)
     half_window: int = eqx.field(static=True)
     block: int = eqx.field(static=True, default=32)  # queries per block
+    flash: bool = eqx.field(static=True, default=False)
+    fused_qkvg: Linear | None = None
+
+    def _precompute_inference(self, mosaic_gpu: bool) -> "SlidingWindowAttention":
+        qkvg = (
+            fuse_linears(self.linear_q, self.linear_k, self.linear_v, self.linear_g)
+            if mosaic_gpu
+            else None
+        )
+        return dataclasses.replace(self, fused_qkvg=qkvg)
 
     def window_index(self, mask: Bool[Array, " N"]) -> SlidingWindowIndex:
         """Precompute the real-first atom permutation and sliding-window indices for `mask`."""
@@ -167,9 +180,22 @@ class SlidingWindowAttention(eqx.Module):
     ) -> Float[Array, "N d"]:
         heads = lambda y: y.reshape(*y.shape[:-1], self.num_heads, -1)
         cos, sin = rope
-        q = _rotate(_rms_norm(heads(self.linear_q(x))), cos, sin)
-        k = _rotate(_rms_norm(heads(self.linear_k(x))), cos, sin)
-        v = heads(self.linear_v(x))
+        if self.fused_qkvg is not None:
+            q_raw, k_raw, v_raw, g_raw = split_fused(
+                self.fused_qkvg(x), self.linear_q, self.linear_k, self.linear_v, self.linear_g
+            )
+        else:
+            q_raw, k_raw, v_raw, g_raw = (
+                self.linear_q(x),
+                self.linear_k(x),
+                self.linear_v(x),
+                self.linear_g(x),
+            )
+        q = _rotate(_rms_norm(heads(q_raw)), cos, sin)
+        k = _rotate(_rms_norm(heads(k_raw)), cos, sin)
+        v = heads(v_raw)
+        if self.flash and self.linear_q.compute_dtype == "bfloat16":
+            q, k, v = q.astype(jnp.bfloat16), k.astype(jnp.bfloat16), v.astype(jnp.bfloat16)
         w = self.window_index(mask) if window_index is None else window_index
         # Sort real atoms first, keeping their order, so that windows count only real atoms.
         q, k, v = q[w.order], k[w.order], v[w.order]
@@ -177,8 +203,8 @@ class SlidingWindowAttention(eqx.Module):
         out = jax.vmap(lambda q, k, v, a: jax.nn.dot_product_attention(q, k, v, mask=a[None]))(
             windows.query_blocks(q), k[w.index], v[w.index], w.allowed
         )
-        out = out.reshape(-1, x.shape[-1])[: x.shape[0]][w.inv_order]
-        return self.linear_o(out * jax.nn.sigmoid(self.linear_g(x)))
+        out = out.reshape(-1, x.shape[-1])[: x.shape[0]][w.inv_order].astype(x.dtype)
+        return self.linear_o(out * jax.nn.sigmoid(g_raw))
 
 
 class SlidingWindowLayer(eqx.Module):
@@ -210,12 +236,21 @@ class SlidingWindowTransformer(eqx.Module):
 
     layers: SlidingWindowLayer  # stacked
     rope: Rope3D
+    mosaic_gpu: bool = eqx.field(static=True, default=False)
 
     def modulations(self, c: Float[Array, "N Ca"]) -> Float[Array, "layers N 6Ca"]:
         return jax.vmap(lambda layer: layer.modulation(jax.nn.silu(c)))(self.layers)
 
     def window_index(self, mask: Bool[Array, " N"]) -> SlidingWindowIndex:
         return self.layers.attention.window_index(mask)
+
+    def prepare_layers(
+        self, modulations: Float[Array, "layers N 6Ca"]
+    ) -> tuple[tuple[SlidingWindowLayer, Float[Array, "N 6Ca"]], ...]:
+        """Unstack per-layer weights and constant modulations once outside the sampling loop."""
+        num_layers = modulations.shape[0]
+        at_i = lambda tree, i: jax.tree.map(lambda x: x[i] if eqx.is_array(x) else x, tree)
+        return tuple((at_i(self.layers, i), modulations[i]) for i in range(num_layers))
 
     def __call__(
         self,
@@ -225,15 +260,27 @@ class SlidingWindowTransformer(eqx.Module):
         mask: Bool[Array, " N"],
         *,
         window_index: SlidingWindowIndex | None = None,
+        prepared_layers: tuple[tuple[SlidingWindowLayer, Float[Array, "N 6Ca"]], ...] | None = None,
     ) -> Float[Array, "N Ca"]:
         if window_index is None:
             window_index = self.window_index(mask)
+        if prepared_layers is not None:
+
+            @jax.checkpoint
+            def unrolled_step(x, layer, modulation):
+                return keep_dtypes(layer(x, modulation, rope, mask, window_index=window_index), x)
+
+            for layer, modulation in prepared_layers:
+                x = unrolled_step(x, layer, modulation)
+            return x
 
         def step(layer_and_modulation, x, key):
             layer, modulation = layer_and_modulation
             return layer(x, modulation, rope, mask, window_index=window_index)
 
-        return scan_layers(step, x, (self.layers, modulations))
+        return scan_layers(
+            step, x, (self.layers, modulations), unroll=True if self.mosaic_gpu else 1
+        )
 
 
 class AtomContext(eqx.Module):
@@ -243,6 +290,7 @@ class AtomContext(eqx.Module):
     rope: tuple[Float[Array, "N R"], Float[Array, "N R"]]
     modulations: Float[Array, "layers N 6Ca"]
     window_index: SlidingWindowIndex
+    prepared_layers: tuple[tuple[SlidingWindowLayer, Float[Array, "N 6Ca"]], ...] | None = None
 
 
 class AtomEncoder(eqx.Module):
@@ -257,11 +305,14 @@ class AtomEncoder(eqx.Module):
 
     def condition(self, atoms: Atoms) -> AtomContext:
         c = self.norm(self.embed_features(atoms.features))
+        mods = self.transformer.modulations(c)
+        prepared = self.transformer.prepare_layers(mods) if self.transformer.mosaic_gpu else None
         return AtomContext(
             single=c,
             rope=self.transformer.rope(atoms.ref_pos, atoms.ref_space_uid),
-            modulations=self.transformer.modulations(c),
+            modulations=mods,
             window_index=self.transformer.window_index(atoms.mask),
+            prepared_layers=prepared,
         )
 
     def __call__(
@@ -278,7 +329,12 @@ class AtomEncoder(eqx.Module):
         if self.linear_r is not None:
             q = q + self.linear_r(r)
         q = self.transformer(
-            q, context.modulations, context.rope, mask, window_index=context.window_index
+            q,
+            context.modulations,
+            context.rope,
+            mask,
+            window_index=context.window_index,
+            prepared_layers=context.prepared_layers,
         )
         a = jax.nn.relu(self.linear_token(q))
         return mean_atoms_to_tokens(a, atom_to_token, mask, num_tokens), q
@@ -302,7 +358,12 @@ class AtomDecoder(eqx.Module):
     ) -> Float[Array, "N 3"]:
         q = q + self.linear_a(a)[atom_to_token]
         q = self.transformer(
-            q, context.modulations, context.rope, mask, window_index=context.window_index
+            q,
+            context.modulations,
+            context.rope,
+            mask,
+            window_index=context.window_index,
+            prepared_layers=context.prepared_layers,
         )
         return self.linear_out(self.norm_out(q))
 
@@ -343,6 +404,9 @@ class DiffusionContext(eqx.Module):
     encoder: AtomContext
     decoder: AtomContext
     token_biases: Float[Array, "L heads T T"]
+    token_biases_masked: bool = eqx.field(static=True, default=False)
+    token_biases_log2e: bool = eqx.field(static=True, default=False)
+    token_layers: tuple[PreparedLayer, ...] | None = None
 
     @property
     def atom_mask(self) -> Bool[Array, " N"]:
@@ -369,11 +433,59 @@ class DiffusionModule(AbstractDiffusionModule[Features]):
     def prepare(self, features: Features, inputs: TrunkInputs, state: TrunkState) -> DiffusionContext:
         z = self.conditioning.pair(state.z, inputs.extras.relative_positions)
         encoder = self.encoder.condition(features.atoms)
+        dec_mods = self.decoder.transformer.modulations(encoder.single)
+        dec_prepared = (
+            self.decoder.transformer.prepare_layers(dec_mods)
+            if self.decoder.transformer.mosaic_gpu
+            else None
+        )
         decoder = AtomContext(
             single=encoder.single,
             rope=encoder.rope,
-            modulations=self.decoder.transformer.modulations(encoder.single),
+            modulations=dec_mods,
             window_index=self.decoder.transformer.window_index(features.atoms.mask),
+            prepared_layers=dec_prepared,
+        )
+        token_biases = self.transformer.pair_biases(z)
+        token_biases_masked = bool(self.transformer.layers.attention.attention.flash)
+        token_biases_log2e = False
+        if token_biases_masked:
+            min_bias = jnp.finfo(jnp.bfloat16).min / 2
+            token_biases = jnp.where(
+                features.token_mask[None, None, None, :],
+                token_biases.astype(jnp.bfloat16),
+                min_bias,
+            )
+            tok_att = self.transformer.layers.attention
+            tok_attn = tok_att.attention
+            if (
+                self.transformer.mosaic_gpu
+                and tok_att.keys is None
+                and tok_attn.linear_g is not None
+                and tok_attn.linear_q.compute_dtype == "bfloat16"
+            ):
+                from jfold.mosaic_gpu import is_supported, qkvg_seq_align
+
+                tok_len = features.token_mask.shape[0]
+                tok_head_dim = tok_attn.linear_q.weight.shape[-2] // tok_attn.num_heads
+                if is_supported() and tok_len >= 64 and tok_head_dim in (32, 48, 64, 128):
+                    log2e = math.log2(math.e)
+                    token_biases = (
+                        jnp.maximum(token_biases.astype(jnp.float32), -1e9) * log2e
+                    ).astype(jnp.bfloat16)
+                    pad_m = qkvg_seq_align(tok_len, tok_head_dim) - tok_len
+                    if pad_m:
+                        token_biases = jnp.pad(
+                            token_biases, [(0, 0), (0, 0), (0, pad_m), (0, 0)]
+                        )
+                        token_biases = jnp.pad(
+                            token_biases,
+                            [(0, 0), (0, 0), (0, 0), (0, pad_m)],
+                            constant_values=jnp.bfloat16(-1e9),
+                        )
+                    token_biases_log2e = True
+        token_layers = (
+            self.transformer.prepare_layers(token_biases) if token_biases_log2e else None
         )
         no_trunk = jnp.zeros((inputs.s_inputs.shape[0], 0), inputs.s_inputs.dtype)
         return DiffusionContext(
@@ -382,26 +494,58 @@ class DiffusionModule(AbstractDiffusionModule[Features]):
             atoms=features.atoms,
             encoder=encoder,
             decoder=decoder,
-            token_biases=self.transformer.pair_biases(z),
+            token_biases=token_biases,
+            token_biases_masked=token_biases_masked,
+            token_biases_log2e=token_biases_log2e,
+            token_layers=token_layers,
         )
+
+    def step_conditioning(
+        self, context: DiffusionContext, t_hats: Float[Array, " S"]
+    ) -> tuple[Float[Array, "S T Cs"], Float[Array, "S T Ct"]]:
+        def one(t):
+            s = self.conditioning.single_step(context.s_base, t)
+            return s, self.linear_s(self.norm_s(s))
+
+        return jax.vmap(one)(t_hats)
 
     def __call__(
         self,
         context: DiffusionContext,
         x_noisy: Float[Array, "N 3"],
         t: Float[Array, ""],
+        step_cond: tuple[Float[Array, "T Cs"], Float[Array, "T Ct"]] | None = None,
     ) -> Float[Array, "N 3"]:
         atoms, sigma_data = context.atoms, self.sigma_data
-        s = self.conditioning.single_step(context.s_base, t)
+        if step_cond is None:
+            s = self.conditioning.single_step(context.s_base, t)
+            s_proj = self.linear_s(self.norm_s(s))
+        else:
+            s, s_proj = step_cond
         r = edm_in(x_noisy, t, sigma_data)
         num_tokens = context.token_mask.shape[0]
         a, q = self.encoder(context.encoder, atoms.atom_to_token, atoms.mask, num_tokens, r)
-        a = a + self.linear_s(self.norm_s(s))
-        a = self.transformer(a, s, context.token_biases, context.token_mask)
+        a = a + s_proj
+        a = self.transformer(
+            a,
+            s,
+            context.token_biases,
+            context.token_mask,
+            pre_masked=context.token_biases_masked,
+            bias_is_log2e=context.token_biases_log2e,
+            prepared_layers=context.token_layers,
+        )
         r_update = self.decoder(
             self.norm_a(a), q, context.decoder, atoms.atom_to_token, atoms.mask
         )
         return edm_out(x_noisy, r_update, t, sigma_data)
+
+    def _autocast(self, cast, *, diffusion: bool = False):
+        if not diffusion:
+            return self
+        out = cast(self)
+        keep = lambda d: (d.encoder.linear_r, d.decoder.linear_out)
+        return eqx.tree_at(keep, out, keep(self), is_leaf=lambda x: x is None)
 
 
 class ClampedOuterProductMean(eqx.Module):
@@ -412,11 +556,20 @@ class ClampedOuterProductMean(eqx.Module):
     linear_a: Linear
     linear_b: Linear
     linear_out: Linear
+    fused_ab: Linear | None = None
+
+    def _precompute_inference(self, mosaic_gpu: bool) -> "ClampedOuterProductMean":
+        return dataclasses.replace(
+            self,
+            fused_ab=fuse_linears(self.linear_a, self.linear_b) if mosaic_gpu else None,
+        )
 
     def __call__(
         self, m: Float[Array, "S T Cm"], msa_mask: Bool[Array, "S T"]
     ) -> Float[Array, "T T Cz"]:
-        outer, count = outer_product_sum(self.norm, self.linear_a, self.linear_b, m, msa_mask)
+        outer, count = outer_product_sum(
+            self.norm, self.linear_a, self.linear_b, m, msa_mask, fused_ab=self.fused_ab
+        )
         return self.linear_out(outer) / jnp.maximum(count, 1)[..., None]
 
 
@@ -470,8 +623,14 @@ class ConfidenceModule(AbstractConfidenceModule[Features]):
         z = self.norm_z(state.z) + extras.relative_positions + extras.bonds
         z = z + self.singles_to_pair(self.norm_s_inputs(inputs.s_inputs))
         z = z + self.distances(pairwise_distances(coords[features.rep_atom]))
-        _, out = self.stack(None, z, mask, key=key)
-        z = z + out
+        stack_dtype = self.stack.layers.transition_z.linear_a.compute_dtype
+        if stack_dtype is not None:
+            z_in = z.astype(jnp.dtype(stack_dtype))
+            _, out = self.stack(None, z_in, mask, key=key)
+            z = (z_in + out).astype(jnp.float32)
+        else:
+            _, out = self.stack(None, z, mask, key=key)
+            z = z + out
         s = self.pooling(z, mask)
         atom_to_token = features.atoms.atom_to_token
         # Each atom's index within its token, capped at the heads' last position.
@@ -482,6 +641,11 @@ class ConfidenceModule(AbstractConfidenceModule[Features]):
             plddt=self.plddt(s, atom_to_token, position),
             resolved=None if self.resolved is None else self.resolved(s, atom_to_token, position),
         )
+
+    def _autocast(self, cast):
+        out = cast(self)
+        keep = lambda m: (m.pae, m.pde, m.plddt, m.resolved)
+        return eqx.tree_at(keep, out, keep(self), is_leaf=lambda x: x is None)
 
 
 def _flash_attend(

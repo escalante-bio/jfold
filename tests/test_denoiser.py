@@ -438,3 +438,77 @@ def test_denoising_step_matches_reference(case, padding):
     assert rel_err(out[:NUM_ATOMS], ref) < 1e-5
     grads = jax.grad(lambda x: _denoise(ours, *args, x)[:NUM_ATOMS].sum())(jnp.array(noisy_in))
     assert_finite((out, grads))
+
+
+@pytest.mark.skipif(jax.default_backend() != "gpu", reason="cuDNN flash attention needs a GPU")
+@pytest.mark.parametrize("c_token", [24, 32], ids=["xla-bf16", "cudnn-flash"])
+@pytest.mark.parametrize("padding", [0, 40], ids=["unpadded", "padded"])
+def test_denoiser_autocast_diffusion_flag(padding, c_token):
+    """Check `autocast(..., diffusion=True)` keeps 3D coordinate boundaries in float32 while
+    casting the transformer and atom stacks to bfloat16 + flash, and `diffusion=False` leaves
+    the denoiser untouched."""
+    from opendde.model.modules.diffusion import DiffusionModule as RefDiffusionModule
+
+    from jfold.model import StructureModel, autocast
+
+    _, _, convert, features, relative_positions, (c_s, c_z, c_inputs) = _opendde()
+    blocks = {"n_blocks": 1, "n_heads": HEADS}
+    module = RefDiffusionModule(
+        sigma_data=16.0,
+        c_atom=C_ATOM,
+        c_atompair=C_PAIR,
+        c_token=c_token,
+        c_s=c_s,
+        c_z=c_z,
+        c_s_inputs=c_inputs,
+        atom_encoder=blocks,
+        transformer=blocks,
+        atom_decoder=blocks,
+    )
+    randomize(module, seed=0)
+    ours = convert(module)
+    dummy = StructureModel(
+        input_embedder=None, trunk_init=None, trunk=None, diffusion=ours, distogram=None
+    )
+
+    off = autocast(dummy, "bfloat16", flash=True, cast_weights=True, diffusion=False).diffusion
+    assert off.transformer.layers.attention.attention.linear_q.compute_dtype is None
+    assert not off.transformer.layers.attention.attention.flash
+
+    fast = autocast(dummy, "bfloat16", flash=True, cast_weights=True, diffusion=True).diffusion
+    assert fast.transformer.layers.attention.attention.linear_q.compute_dtype == "bfloat16"
+    assert fast.transformer.layers.attention.attention.linear_q.weight.dtype == jnp.bfloat16
+    assert fast.transformer.layers.attention.attention.flash
+    assert fast.encoder.linear_r.compute_dtype is None
+    assert fast.decoder.linear_out.compute_dtype is None
+
+    x = make_inputs(c_s, c_z, NUM_ATOMS, NUM_TOKENS, np.arange(NUM_ATOMS) // ATOMS_PER_TOKEN, 1)
+    tok = make_tokens(NUM_TOKENS, c_inputs, 4)
+    x_noisy = 10 * np.random.default_rng(5).standard_normal((NUM_ATOMS, 3), dtype=np.float32)
+    x_in = padded(x, padding, seed=2) if padding else x
+    num_tokens = x_in.num_tokens
+    relpe = np.zeros((num_tokens, num_tokens, relative_positions(x, tok).shape[-1]), np.float32)
+    relpe[:NUM_TOKENS, :NUM_TOKENS] = relative_positions(x, tok)
+    s_inputs = np.concatenate(
+        [tok.s_inputs, np.ones((num_tokens - NUM_TOKENS, c_inputs), np.float32)]
+    )
+    atoms = Atoms(
+        features=jnp.array(features(x_in)),
+        ref_pos=jnp.array(x_in.ref_pos),
+        ref_space_uid=jnp.array(x_in.ref_space_uid),
+        atom_to_token=jnp.array(x_in.atom_to_token),
+        mask=jnp.arange(x_in.num_atoms) < NUM_ATOMS,
+    )
+    token_mask = jnp.arange(num_tokens) < NUM_TOKENS
+    noisy_in = np.concatenate([x_noisy, np.ones((x_in.num_atoms - NUM_ATOMS, 3), np.float32)])
+    args = (atoms, s_inputs, x_in.s_trunk, x_in.z_trunk, relpe, token_mask)
+
+    ref_out = _denoise(ours, *args, noisy_in)
+    ctx = eqx.filter_jit(lambda m: m.context(*args))(fast)
+    assert ctx.token_biases.dtype == jnp.bfloat16 and ctx.token_biases_masked
+    assert ctx.encoder_modulations is not None and ctx.decoder_modulations is not None
+    fast_out = _denoise(fast, *args, noisy_in)
+
+    assert rel_err(fast_out[:NUM_ATOMS], ref_out[:NUM_ATOMS]) < 5e-2
+    grads = jax.grad(lambda x: _denoise(fast, *args, x)[:NUM_ATOMS].sum())(jnp.array(noisy_in))
+    assert_finite((fast_out, grads))

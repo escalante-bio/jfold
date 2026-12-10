@@ -1,6 +1,7 @@
 """The `StructureModel` that every jfold model is built as, and the AF3 recycling trunk."""
 
 import dataclasses
+import math
 
 import equinox as eqx
 import jax
@@ -8,10 +9,28 @@ import jax.numpy as jnp
 from jaxtyping import Array, Float, PRNGKeyArray
 
 from jfold.blocks.confidence import PairHead
-from jfold.blocks.msa import AbstractMSAModule
-from jfold.blocks.pairformer import AbstractPairformer, with_flash_triangle_attention
+from jfold.blocks.diffusion import DiffusionTransformer
+from jfold.blocks.msa import (
+    AbstractMSAModule,
+    OuterProductMean,
+    PairWeightedAveraging,
+    ProjectedOuterProductMean,
+)
+from jfold.blocks.pairformer import (
+    AbstractPairformer,
+    TriangleAttention,
+    with_flash_triangle_attention,
+)
 from jfold.blocks.templates import TemplateEmbedder
-from jfold.nn import LayerNorm, Linear, keep_dtypes, split_key, to_float32, with_compute_dtype
+from jfold.nn import (
+    LayerNorm,
+    Linear,
+    fuse_linears,
+    keep_dtypes,
+    split_key,
+    to_float32,
+    with_compute_dtype,
+)
 from jfold.sampling import StructureSampler, UpstreamSampler
 from jfold.sampling.schedules import Schedule
 from jfold.slots import (
@@ -128,11 +147,15 @@ class StructureModel[F](eqx.Module):
         """Build a structure sampler from the finished trunk `state`, with keyword `changes`
         overriding any upstream sampler setting."""
         context = self.diffusion.prepare(features, inputs, state)
-        settings = self.sampling.settings(num_steps, schedule=schedule)
+        settings = dataclasses.replace(self.sampling.settings(num_steps, schedule=schedule), **changes)
+        gammas = jnp.where(settings.sigmas[1:] > settings.gamma_min, settings.gamma_0, 0.0)
+        t_hats = settings.sigmas[:-1] * (1 + gammas)
+        step_inputs = self.diffusion.step_conditioning(context, t_hats)
         return StructureSampler(
             denoise=eqx.Partial(self.diffusion, context),
             atom_mask=context.atom_mask.astype(jnp.float32),
-            settings=dataclasses.replace(settings, **changes),
+            settings=settings,
+            step_inputs=step_inputs,
         )
 
     def confidence_logits(
@@ -152,7 +175,8 @@ class StructureModel[F](eqx.Module):
 
 
 def _with_flash[M](module: M, flash: bool) -> M:
-    """Set `flash` on every module with a `flash` field (`TriangleAttention`, `ESMC`)."""
+    """Set `flash` on every module with a `flash` field (`TriangleAttention`, `Attention`,
+    `ESMC`)."""
     is_flash = lambda x: (
         isinstance(x, eqx.Module) and any(f.name == "flash" for f in dataclasses.fields(x))
     )
@@ -163,26 +187,123 @@ def _with_flash[M](module: M, flash: bool) -> M:
     )
 
 
+def _precompute_node(node: eqx.Module, mosaic_gpu: bool) -> eqx.Module:
+    """Apply (or clear) static inference-time weight fusions and norm foldings once during
+    model transformation rather than inside the forward pass."""
+    if isinstance(node, TriangleAttention):
+        att = node.attention
+        if (
+            mosaic_gpu
+            and node.flash
+            and att.linear_g is not None
+            and att.linear_q.compute_dtype == "bfloat16"
+        ):
+            qkvg = fuse_linears(att.linear_q, att.linear_k, att.linear_v, att.linear_g)
+            log2e = math.log2(math.e)
+            lb = node.linear_bias
+            bias_log2e = dataclasses.replace(
+                lb,
+                weight=(lb.weight.astype(jnp.float32) * log2e).astype(lb.weight.dtype),
+                bias=None
+                if lb.bias is None
+                else (lb.bias.astype(jnp.float32) * log2e).astype(lb.bias.dtype),
+            )
+            return dataclasses.replace(node, fused_qkvg=qkvg, bias_log2e=bias_log2e)
+        return dataclasses.replace(node, fused_qkvg=None, bias_log2e=None)
+    if isinstance(node, PairWeightedAveraging):
+        return dataclasses.replace(
+            node,
+            fused_vg=fuse_linears(node.linear_v, node.linear_g) if mosaic_gpu else None,
+        )
+    if isinstance(node, (OuterProductMean, ProjectedOuterProductMean)):
+        return dataclasses.replace(
+            node,
+            fused_ab=fuse_linears(node.linear_a, node.linear_b) if mosaic_gpu else None,
+        )
+    if isinstance(node, DiffusionTransformer):
+        if mosaic_gpu:
+            return node.with_precomputed()
+        return dataclasses.replace(
+            node,
+            folded_modulations=None,
+            fused_qkvg=None,
+            fused_qg=None,
+            fused_kv=None,
+            fused_ab=None,
+        )
+    if hasattr(node, "_precompute_inference"):
+        return node._precompute_inference(mosaic_gpu)
+    return node
+
+
+def _with_mosaic_gpu[M](module: M, mosaic_gpu: bool) -> M:
+    """Recursively set `mosaic_gpu` on every module with a `mosaic_gpu` field (`LayerNorm`,
+    `Transition`, `SwiGLU`, `TriangleMultiplication`, `TriangleAttention`,
+    `DiffusionTransformer`) and apply static inference-time weight fusions/foldings."""
+
+    def recurse(node):
+        if isinstance(node, eqx.Module):
+            changes = {}
+            for f in dataclasses.fields(node):
+                if f.name == "mosaic_gpu":
+                    changes["mosaic_gpu"] = mosaic_gpu
+                else:
+                    val = getattr(node, f.name)
+                    new_val = recurse(val)
+                    if new_val is not val:
+                        changes[f.name] = new_val
+            out = dataclasses.replace(node, **changes) if changes else node
+            return _precompute_node(out, mosaic_gpu)
+        if isinstance(node, tuple):
+            return tuple(recurse(x) for x in node)
+        if isinstance(node, list):
+            return [recurse(x) for x in node]
+        if isinstance(node, dict):
+            return {k: recurse(v) for k, v in node.items()}
+        return node
+
+    return recurse(module)
+
+
 def autocast[M: eqx.Module](
     model: M,
     dtype: str | None = "bfloat16",
     *,
     flash: bool = False,
     cast_weights: bool = False,
+    diffusion: bool = False,
+    confidence: bool = False,
+    mosaic_gpu: bool = False,
 ) -> M:
     """Return `model` with its trunk (and any trunk-precision diffusion pre-refiner, such as
-    OpenDDE's) computing linear layers in `dtype`, keeping the input embedder, diffusion
-    denoiser, distogram and confidence head in float32.
+    OpenDDE's) computing linear layers in `dtype`, keeping the input embedder and distogram
+    in float32. The diffusion denoiser and confidence module stay in float32 unless
+    `diffusion` / `confidence` are True (keeping 3D coordinate boundaries and final confidence
+    logit readouts in float32).
 
-    With `flash`, triangle attention and ESMC attention run with cuDNN's flash attention in
-    bfloat16. With `cast_weights`, linear weights in those parts are also stored in `dtype`
-    to halve their device memory."""
-    cast = lambda p: _with_flash(with_compute_dtype(p, dtype, cast_weights=cast_weights), flash)
+    With `flash`, triangle attention, `Attention` (including the diffusion transformer) and
+    ESMC attention run with cuDNN's flash attention in bfloat16 (and `LocalAttention` runs in
+    bfloat16). With `cast_weights`, linear weights in those parts are also stored in `dtype`
+    to halve their device memory. With `mosaic_gpu`, gated projections in `Transition`,
+    `SwiGLU` and `TriangleMultiplication` use fused Hopper (SM90) Pallas Mosaic GPU kernels
+    with automatic pure-JAX fallback on other devices or unaligned shapes."""
+    cast = lambda p: _with_mosaic_gpu(
+        _with_flash(with_compute_dtype(p, dtype, cast_weights=cast_weights), flash),
+        mosaic_gpu,
+    )
     if not isinstance(model, StructureModel):
         return cast(model)
+    conf = (
+        model.confidence._autocast(cast)
+        if confidence and model.confidence is not None
+        else model.confidence
+    )
     return dataclasses.replace(
         model,
         trunk_init=cast(model.trunk_init),
         trunk=cast(model.trunk),
-        diffusion=model.diffusion._autocast(cast),
+        diffusion=None
+        if model.diffusion is None
+        else model.diffusion._autocast(cast, diffusion=diffusion),
+        confidence=conf,
     )

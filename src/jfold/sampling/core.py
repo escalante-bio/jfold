@@ -151,6 +151,8 @@ def integrate(
     atom_mask: Float[Array, " A"],
     settings: SamplerSettings,
     noise: Noise,
+    *,
+    step_inputs=None,
 ) -> Float[Array, "A 3"]:
     """Run the sampler deterministically on the draws in `noise`, centring and aligning on the atoms
     in `atom_mask`."""
@@ -163,19 +165,25 @@ def integrate(
 
     @jax.checkpoint
     def step(x, inputs):
-        sigma, sigma_next, gamma, eps, rotation, translation = inputs
+        if step_inputs is None:
+            sigma, sigma_next, gamma, eps, rotation, translation = inputs
+            step_in = None
+        else:
+            sigma, sigma_next, gamma, eps, rotation, translation, step_in = inputs
         if not s.augment_after_noise:
             x = reframe(x, rotation, translation)
         t_hat = sigma * (1 + gamma)
         x = x + s.noise_scale * jnp.sqrt(jnp.maximum(t_hat**2 - sigma**2, 0.0)) * eps
         if s.augment_after_noise:
             x = reframe(x, rotation, translation)
-        x0 = denoise(x, t_hat)
+        x0 = denoise(x, t_hat) if step_in is None else denoise(x, t_hat, step_in)
         x = s.align(x, x0, atom_mask)
         x = s.update(x, x0, t_hat, sigma_next, s.step_scale)
         return x, None
 
     xs = (s.sigmas[:-1], s.sigmas[1:], gammas, noise.churn, noise.rotations, noise.translations)
+    if step_inputs is not None:
+        xs = (*xs, step_inputs)
     x, _ = jax.lax.scan(step, s.sigmas[0] * noise.init, xs)
     return x
 
@@ -186,7 +194,8 @@ def sample(
     settings: SamplerSettings,
     *,
     key: PRNGKeyArray,
+    step_inputs=None,
 ) -> Float[Array, "A 3"]:
     """Draw new `Noise` from `key` and run the sampler with it."""
     noise = Noise.draw(key, num_steps=settings.num_steps, num_atoms=atom_mask.shape[0])
-    return integrate(denoise, atom_mask, settings, noise)
+    return integrate(denoise, atom_mask, settings, noise, step_inputs=step_inputs)
