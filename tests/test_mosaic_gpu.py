@@ -637,3 +637,102 @@ def test_autocast_precomputes_fusions_and_matches_reference():
     m_opt = eqx.filter_jit(dt_opt.modulations)(s_in)
     for field in ("attn_scale", "attn_shift", "trans_scale", "trans_shift", "attn_gate", "trans_gate"):
         assert rel_err(getattr(m_opt, field), getattr(m_ref, field)) < 2e-2
+
+
+@needs_hopper
+def test_fp8_trunk_kernels_and_autocast():
+    """Check Hopper FP8 `layer_norm_fp8`, `gated_projection_fp8` (standard, channel_major,
+    dual_in+residual), `fp8_matmul`, and `autocast(..., mosaic_gpu=True, fp8=True)`."""
+    from jfold.mosaic_gpu import (
+        can_use_mgpu_fp8,
+        fp8_matmul,
+        gated_projection_fp8,
+        layer_norm_fp8,
+        quantize_fp8_channel,
+    )
+
+    k = jax.random.split(jax.random.key(91), 16)
+    x = jax.random.normal(k[0], (128, 128, 256), jnp.bfloat16) * 1.5
+    xb = jax.random.normal(k[1], (128, 128, 256), jnp.bfloat16) * 1.5
+    w_ln = jax.random.normal(k[2], (256,), jnp.float32) * 0.2 + 1.0
+    b_ln = jax.random.normal(k[3], (256,), jnp.float32) * 0.1
+
+    # 1. Triton layer_norm_fp8 matches pure-JAX reference
+    yq, ysc = jax.jit(lambda a: layer_norm_fp8(a, w_ln, b_ln, use_triton=True))(x)
+    rq, rsc = jax.jit(lambda a: layer_norm_fp8(a, w_ln, b_ln, use_triton=False))(x)
+    assert yq.dtype == jnp.float8_e4m3fn and ysc.dtype == jnp.float32
+    assert rel_err(yq.astype(jnp.float32) * ysc[..., None], rq.astype(jnp.float32) * rsc[..., None]) < 5e-3
+
+    # 2. gated_projection_fp8 (silu, channel_major, dual_in+residual) matches reference
+    wa = jax.random.normal(k[4], (512, 256), jnp.float32) * 0.05
+    wb = jax.random.normal(k[5], (512, 256), jnp.float32) * 0.05
+    ba = jax.random.normal(k[6], (512,), jnp.float32) * 0.05
+    bb = jax.random.normal(k[7], (512,), jnp.float32) * 0.05
+    waq, was = quantize_fp8_channel(wa)
+    wbq, wbs = quantize_fp8_channel(wb)
+    assert can_use_mgpu_fp8(yq, waq, wbq)
+
+    got_silu = jax.jit(
+        lambda *a: gated_projection_fp8(*a, ba=ba, bb=bb, mode="silu", use_mosaic_gpu=True)
+    )(yq, ysc, waq, was, wbq, wbs)
+    ref_silu = jax.jit(
+        lambda *a: gated_projection_fp8(*a, ba=ba, bb=bb, mode="silu", use_mosaic_gpu=False)
+    )(yq, ysc, waq, was, wbq, wbs)
+    assert rel_err(got_silu, ref_silu) < 2e-2
+
+    mask = jax.random.bernoulli(k[8], 0.8, (128, 128))
+    got_cm = jax.jit(
+        lambda *a: gated_projection_fp8(
+            *a, mask=mask, mode="sigmoid", channel_major=True, use_mosaic_gpu=True
+        )
+    )(yq, ysc, waq, was, wbq, wbs)
+    ref_cm = jax.jit(
+        lambda *a: gated_projection_fp8(
+            *a, mask=mask, mode="sigmoid", channel_major=True, use_mosaic_gpu=False
+        )
+    )(yq, ysc, waq, was, wbq, wbs)
+    assert got_cm.shape == (512, 128, 128)
+    assert rel_err(got_cm, ref_cm) < 2e-2
+
+    xbq, xbsc = jax.jit(lambda a: layer_norm_fp8(a, w_ln, b_ln, use_triton=True))(xb)
+    res = jax.random.normal(k[9], (128, 128, 512), jnp.bfloat16)
+    got_res = jax.jit(
+        lambda *a: gated_projection_fp8(
+            *a[:6], xb_q=a[6], xsb=a[7], residual=a[8], mode="sigmoid", use_mosaic_gpu=True
+        )
+    )(yq, ysc, waq, was, wbq, wbs, xbq, xbsc, res)
+    ref_res = jax.jit(
+        lambda *a: gated_projection_fp8(
+            *a[:6], xb_q=a[6], xsb=a[7], residual=a[8], mode="sigmoid", use_mosaic_gpu=False
+        )
+    )(yq, ysc, waq, was, wbq, wbs, xbq, xbsc, res)
+    assert rel_err(got_res, ref_res) < 2e-2
+
+    # 3. fp8_matmul matches bf16 linear closely
+    got_mm = jax.jit(lambda a, s: fp8_matmul(a, s, waq, was, ba))(yq, ysc)
+    ref_mm = (yq.astype(jnp.float32) * ysc[..., None]) @ wa.T + ba
+    assert rel_err(got_mm, ref_mm) < 1e-1
+
+    # 4. Module-level autocast(..., mosaic_gpu=True, fp8=True) on Transition, TriMul, TriAtt
+    lin = lambda key, i, o: Linear(jax.random.normal(key, (o, i), jnp.float32) * 0.05)
+    ln = lambda d: LayerNorm(jnp.ones(d, jnp.float32), jnp.zeros(d, jnp.float32))
+    tr = Transition(ln(256), lin(k[10], 256, 512), lin(k[11], 256, 512), lin(k[12], 512, 256))
+    tr_bf = autocast(tr, "bfloat16", cast_weights=True, mosaic_gpu=True, fp8=False)
+    tr_f8 = autocast(tr, "bfloat16", cast_weights=True, mosaic_gpu=True, fp8=True)
+    assert tr_bf.fp8_a is None and tr_f8.fp8_a is not None
+    assert rel_err(eqx.filter_jit(tr_f8)(x), eqx.filter_jit(tr_bf)(x)) < 1e-1
+
+    tm = TriangleMultiplication(
+        ln(256), lin(k[10], 256, 512), lin(k[11], 256, 512), ln(256), lin(k[12], 256, 256), lin(k[13], 256, 256), outgoing=True
+    )
+    tm_bf = autocast(tm, "bfloat16", cast_weights=True, mosaic_gpu=True, fp8=False)
+    tm_f8 = autocast(tm, "bfloat16", cast_weights=True, mosaic_gpu=True, fp8=True)
+    assert tm_bf.fp8_p is None and tm_f8.fp8_p is not None
+    assert rel_err(eqx.filter_jit(tm_f8)(x, mask), eqx.filter_jit(tm_bf)(x, mask)) < 1.5e-1
+
+    att = Attention(lin(k[10], 256, 256), lin(k[11], 256, 256), lin(k[12], 256, 256), lin(k[13], 256, 256), lin(k[14], 256, 256), num_heads=8)
+    ta = TriangleAttention(ln(256), lin(k[15], 256, 8), att)
+    ta_bf = autocast(ta, "bfloat16", flash=True, cast_weights=True, mosaic_gpu=True, fp8=False)
+    ta_f8 = autocast(ta, "bfloat16", flash=True, cast_weights=True, mosaic_gpu=True, fp8=True)
+    assert ta_bf.fp8_qkvg is None and ta_f8.fp8_qkvg is not None
+    assert rel_err(eqx.filter_jit(ta_f8)(x, mask), eqx.filter_jit(ta_bf)(x, mask)) < 1.5e-1

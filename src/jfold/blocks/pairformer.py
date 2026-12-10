@@ -14,6 +14,7 @@ from jaxtyping import Array, Bool, Float, PRNGKeyArray
 from jfold.nn import (
     Attention,
     Dropout,
+    FP8Weight,
     LayerNorm,
     Linear,
     PairBias,
@@ -40,6 +41,20 @@ class TriangleMultiplication(eqx.Module):
     linear_out_g: Linear
     outgoing: bool = eqx.field(static=True)
     mosaic_gpu: bool = eqx.field(static=True, default=False)
+    fp8_p: FP8Weight | None = None
+    fp8_g: FP8Weight | None = None
+    fp8_out: FP8Weight | None = None
+    fp8_out_g: FP8Weight | None = None
+
+    def _precompute_inference(self, mosaic_gpu: bool, *, fp8: bool = False) -> "TriangleMultiplication":
+        use_fp8 = fp8 and mosaic_gpu and self.linear_p.compute_dtype == "bfloat16"
+        return dataclasses.replace(
+            self,
+            fp8_p=FP8Weight.from_linear(self.linear_p) if use_fp8 else None,
+            fp8_g=FP8Weight.from_linear(self.linear_g) if use_fp8 else None,
+            fp8_out=FP8Weight.from_linear(self.linear_out) if use_fp8 else None,
+            fp8_out_g=FP8Weight.from_linear(self.linear_out_g) if use_fp8 else None,
+        )
 
     def __call__(
         self,
@@ -48,6 +63,69 @@ class TriangleMultiplication(eqx.Module):
         *,
         residual: Float[Array, "T T Cz"] | None = None,
     ) -> Float[Array, "T T Cz"]:
+        if (
+            self.fp8_p is not None
+            and self.fp8_g is not None
+            and self.fp8_out is not None
+            and self.fp8_out_g is not None
+            and self.mosaic_gpu
+            and self.linear_p.compute_dtype == "bfloat16"
+            and z.shape[0] * z.shape[1] >= 4096
+        ):
+            from jfold.mosaic_gpu import can_use_mgpu_fp8, gated_projection_fp8, layer_norm_fp8
+
+            zq, zsc = layer_norm_fp8(
+                z.astype(jnp.bfloat16),
+                self.norm_in.weight,
+                self.norm_in.bias,
+                eps=self.norm_in.eps,
+                use_triton=self.norm_in.mosaic_gpu,
+            )
+            if can_use_mgpu_fp8(zq, self.fp8_p.weight, self.fp8_g.weight, channel_major=True):
+                ab_cm = gated_projection_fp8(
+                    zq,
+                    zsc,
+                    self.fp8_p.weight,
+                    self.fp8_p.scale,
+                    self.fp8_g.weight,
+                    self.fp8_g.scale,
+                    ba=self.fp8_p.bias,
+                    bb=self.fp8_g.bias,
+                    mask=pair_mask,
+                    mode="sigmoid",
+                    channel_major=True,
+                )
+                a_cm, b_cm = ab_cm.reshape(2, -1, *z.shape[:2])
+                x = jnp.moveaxis(
+                    jnp.einsum("cik,cjk->cij" if self.outgoing else "cki,ckj->cij", a_cm, b_cm),
+                    0,
+                    -1,
+                )
+                xq, xsc = layer_norm_fp8(
+                    x.astype(jnp.bfloat16),
+                    self.norm_out.weight,
+                    self.norm_out.bias,
+                    eps=self.norm_out.eps,
+                    use_triton=self.norm_out.mosaic_gpu,
+                )
+                fused_res = (
+                    residual if (residual is not None and residual.dtype == jnp.bfloat16) else None
+                )
+                out = gated_projection_fp8(
+                    xq,
+                    xsc,
+                    self.fp8_out.weight,
+                    self.fp8_out.scale,
+                    self.fp8_out_g.weight,
+                    self.fp8_out_g.scale,
+                    xb_q=zq,
+                    xsb=zsc,
+                    ba=self.fp8_out.bias,
+                    bb=self.fp8_out_g.bias,
+                    residual=fused_res,
+                    mode="sigmoid",
+                )
+                return out if (residual is None or fused_res is not None) else residual + out
         z = self.norm_in(z)
         if self.mosaic_gpu and self.linear_p.compute_dtype == "bfloat16":
             from jfold.mosaic_gpu import can_use_mgpu, gated_projection
@@ -115,6 +193,7 @@ class TriangleAttention(eqx.Module):
     mosaic_gpu: bool = eqx.field(default=False, static=True)
     fused_qkvg: Linear | None = None
     bias_log2e: Linear | None = None
+    fp8_qkvg: FP8Weight | None = None
 
     def __call__(
         self,
@@ -133,9 +212,43 @@ class TriangleAttention(eqx.Module):
             from jfold.mosaic_gpu import (
                 can_use_mgpu_tri_attn,
                 can_use_mgpu_tri_attn_qkvg,
+                fp8_matmul,
+                layer_norm_fp8,
                 triangle_attention,
                 triangle_attention_qkvg,
             )
+
+            if self.fp8_qkvg is not None and qkvg is None and z.shape[0] >= 64:
+                zq, zsc = layer_norm_fp8(
+                    z.astype(jnp.bfloat16),
+                    self.norm.weight,
+                    self.norm.bias,
+                    eps=self.norm.eps,
+                    use_triton=self.norm.mosaic_gpu,
+                )
+                qkvg_h = fp8_matmul(
+                    zq, zsc, self.fp8_qkvg.weight, self.fp8_qkvg.scale, self.fp8_qkvg.bias
+                ).reshape(*z.shape[:2], 4, self.attention.num_heads, -1)
+                use_log2e = self.bias_log2e is not None
+                bias_lin = self.bias_log2e if use_log2e else self.linear_bias
+                # Dequantize zn_q on the fly for the tiny [Cz -> H] bias GEMM (exact bf16 bias).
+                bias_raw = bias_lin(zq.astype(jnp.bfloat16) * zsc[..., None].astype(jnp.bfloat16))
+                bias = (
+                    jnp.transpose(bias_raw, (2, 1, 0))
+                    if transpose
+                    else jnp.moveaxis(bias_raw, -1, 0)
+                ).astype(jnp.bfloat16)
+                min_bias = (
+                    jnp.bfloat16(-1e9 * math.log2(math.e))
+                    if use_log2e
+                    else jnp.finfo(jnp.bfloat16).min / 2
+                )
+                bias = jnp.where(pair_mask.any(1 if transpose else 0), bias, min_bias)
+                if can_use_mgpu_tri_attn_qkvg(qkvg_h, bias, col_mode=transpose):
+                    o = triangle_attention_qkvg(
+                        qkvg_h, bias, col_mode=transpose, bias_is_log2e=use_log2e
+                    )
+                    return self.attention.linear_o(o.reshape(*o.shape[:-2], -1))
 
             zn = self.norm(z)
             qkvg_lin = self.fused_qkvg if qkvg is None else qkvg

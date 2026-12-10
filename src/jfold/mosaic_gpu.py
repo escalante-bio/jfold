@@ -479,7 +479,7 @@ def gated_projection(
     n = wa.shape[-2]
     m = xa.size // k
     xa_2d = xa.reshape(m, k)
-    xb_2d = None if xb is None else xb.reshape(m, k)
+    xb_2d = None if xb is None else xb.reshape(m, xb.shape[-1])
     mask_1d = None if mask is None else mask.reshape(m)
     res_2d = None if residual is None else residual.reshape(m, n)
     if use_mosaic_gpu and can_use_mgpu(
@@ -2426,3 +2426,651 @@ def layer_norm(
     if bias is not None:
         y = y + bias
     return y.astype(dtype)
+
+
+# ---------------------------------------------------------------------------
+# Hopper (SM90) FP8 (float8_e4m3fn) Trunk Kernels:
+#   - layer_norm_fp8: fused Triton LayerNorm -> (e4m3fn, row_scale_f32)
+#   - gated_projection_fp8: warp-specialized Hopper FP8 WGMMA dual-projection
+#   - fp8_matmul: cuBLASLt e4m3fn -> bfloat16 with row*col dynamic scaling
+# ---------------------------------------------------------------------------
+
+_E4M3_MAX = 448.0
+
+
+def quantize_fp8_channel(weight: Float[Array, "... O K"]) -> tuple[Array, Float[Array, "... O"]]:
+    """Quantize `weight` channel-wise (along axis `-1`) into `(float8_e4m3fn, float32 scale)`."""
+    wf = weight.astype(jnp.float32)
+    amax = jnp.maximum(jnp.max(jnp.abs(wf), axis=-1), jnp.float32(1e-12))
+    scale = amax * (1.0 / _E4M3_MAX)
+    wq = (wf / scale[..., None]).astype(jnp.float8_e4m3fn)
+    return wq, scale
+
+
+def fp8_matmul(
+    x_q: Array,
+    x_scale: Float[Array, "..."],
+    w_q: Array,
+    w_scale: Float[Array, " O"],
+    bias: Float[Array, " O"] | None = None,
+    *,
+    out_dtype=jnp.bfloat16,
+) -> Array:
+    """Compute `(x_q @ w_q.T) * (x_scale * w_scale) + bias` using Hopper cuBLASLt FP8."""
+    y = jnp.einsum("...i,oi->...o", x_q, w_q, preferred_element_type=jnp.bfloat16)
+    y = y.astype(jnp.float32) * (x_scale[..., None] * w_scale)
+    if bias is not None:
+        y = y + bias.astype(jnp.float32)
+    return y.astype(out_dtype)
+
+
+def _ref_layer_norm_fp8_2d(
+    x: Float[Array, "M C"],
+    weight: Float[Array, " C"] | None,
+    bias: Float[Array, " C"] | None,
+    *,
+    eps: float,
+) -> tuple[Array, Float[Array, " M"]]:
+    y = jax.nn.standardize(x.astype(jnp.float32), epsilon=eps, algorithm="stable")
+    if weight is not None:
+        y = y * weight.astype(jnp.float32)
+    if bias is not None:
+        y = y + bias.astype(jnp.float32)
+    amax = jnp.maximum(jnp.max(jnp.abs(y), axis=-1), jnp.float32(1e-12))
+    scale = amax * (1.0 / _E4M3_MAX)
+    return (y / scale[:, None]).astype(jnp.float8_e4m3fn), scale
+
+
+def _launch_triton_layer_norm_fp8_2d(
+    x: Float[Array, "M C"],
+    weight: Float[Array, " C"] | None,
+    bias: Float[Array, " C"] | None,
+    *,
+    eps: float,
+) -> tuple[Array, Float[Array, " M"]]:
+    m, c = x.shape
+    block_m = 16 if c == 128 else 4
+    m_pad = -m % block_m
+    if m_pad:
+        x = jnp.pad(x, [(0, m_pad), (0, 0)])
+    m_padded = m + m_pad
+    w_f32 = None if weight is None else weight.astype(jnp.float32)
+    b_f32 = None if bias is None else bias.astype(jnp.float32)
+
+    def kernel(x_ref, w_ref, b_ref, out_ref, scale_ref):
+        xv = x_ref[...].astype(jnp.float32)
+        mean = jnp.sum(xv, axis=-1, keepdims=True) * (1.0 / c)
+        d = xv - mean
+        var = jnp.sum(d * d, axis=-1, keepdims=True) * (1.0 / c)
+        y = d * lax.rsqrt(var + eps)
+        if w_ref is not None:
+            y = y * w_ref[...][None, :]
+        if b_ref is not None:
+            y = y + b_ref[...][None, :]
+        amax = jnp.maximum(jnp.max(jnp.abs(y), axis=-1), jnp.float32(1e-12))
+        sc = amax * (1.0 / _E4M3_MAX)
+        scale_ref[...] = sc
+        out_ref[...] = (y / sc[:, None]).astype(jnp.float8_e4m3fn)
+
+    yq, sc = pl.pallas_call(
+        kernel,
+        out_shape=(
+            jax.ShapeDtypeStruct((m_padded, c), jnp.float8_e4m3fn),
+            jax.ShapeDtypeStruct((m_padded,), jnp.float32),
+        ),
+        in_specs=[
+            pl.BlockSpec((block_m, c), lambda i: (i, 0)),
+            None if w_f32 is None else pl.BlockSpec((c,), lambda i: (0,)),
+            None if b_f32 is None else pl.BlockSpec((c,), lambda i: (0,)),
+        ],
+        out_specs=(
+            pl.BlockSpec((block_m, c), lambda i: (i, 0)),
+            pl.BlockSpec((block_m,), lambda i: (i,)),
+        ),
+        grid=(m_padded // block_m,),
+        compiler_params=pltriton.CompilerParams(num_warps=4, num_stages=2),
+    )(x, w_f32, b_f32)
+    return (yq[:m], sc[:m]) if m_pad else (yq, sc)
+
+
+@functools.lru_cache(maxsize=16)
+def _make_triton_ln_fp8_op(eps: float):
+    @jax.custom_batching.custom_vmap
+    def primal(x, weight, bias):
+        return _launch_triton_layer_norm_fp8_2d(x, weight, bias, eps=eps)
+
+    @primal.def_vmap
+    def primal_vmap(axis_size, in_batched, x, weight, bias):
+        b_x, b_w, b_b = in_batched
+        if not (b_w or b_b):
+            x_b = x if b_x else jnp.broadcast_to(x, (axis_size, *x.shape))
+            m = x_b.shape[1]
+            yq, sc = primal(x_b.reshape(axis_size * m, x_b.shape[2]), weight, bias)
+            return (yq.reshape(axis_size, m, -1), sc.reshape(axis_size, m)), (True, True)
+        in_axes = tuple(0 if b else None for b in in_batched)
+        return (
+            jax.vmap(functools.partial(_ref_layer_norm_fp8_2d, eps=eps), in_axes=in_axes)(
+                x, weight, bias
+            ),
+            (True, True),
+        )
+
+    return primal
+
+
+def layer_norm_fp8(
+    x: Float[Array, "... C"],
+    weight: Float[Array, " C"] | None,
+    bias: Float[Array, " C"] | None,
+    *,
+    eps: float = 1e-5,
+    use_triton: bool = True,
+) -> tuple[Array, Float[Array, "..."]]:
+    """Compute LayerNorm and row-wise `float8_e4m3fn` quantization in a single fused kernel."""
+    lead, c = x.shape[:-1], x.shape[-1]
+    if use_triton and can_use_triton_layer_norm(x):
+        yq, sc = _make_triton_ln_fp8_op(float(eps))(x.reshape(-1, c), weight, bias)
+        return yq.reshape(*lead, c), sc.reshape(*lead)
+    yq, sc = _ref_layer_norm_fp8_2d(x.reshape(-1, c), weight, bias, eps=eps)
+    return yq.reshape(*lead, c), sc.reshape(*lead)
+
+
+def _ref_gated_fp8_2d(
+    xa_q: Array,
+    xsa: Float[Array, " M"],
+    wa_q: Array,
+    wsa: Float[Array, " N"],
+    wb_q: Array,
+    wsb: Float[Array, " N"],
+    xb_q: Array | None,
+    xsb: Float[Array, " M"] | None,
+    ba: Float[Array, " N"] | None,
+    bb: Float[Array, " N"] | None,
+    mask: Float[Array, " M"] | None,
+    residual: Float[Array, "M N"] | None,
+    *,
+    mode: Literal["silu", "sigmoid"],
+    channel_major: bool = False,
+) -> Float[Array, "M N"] | Float[Array, "N M"]:
+    xb_eff = xa_q if xb_q is None else xb_q
+    xsb_eff = xsa if xsb is None else xsb
+    a = jnp.einsum("mk,nk->mn", xa_q, wa_q, preferred_element_type=jnp.float32) * (
+        xsa[:, None] * wsa[None, :]
+    )
+    b = jnp.einsum("mk,nk->mn", xb_eff, wb_q, preferred_element_type=jnp.float32) * (
+        xsb_eff[:, None] * wsb[None, :]
+    )
+    if ba is not None:
+        a = a + ba.astype(jnp.float32)
+    if bb is not None:
+        b = b + bb.astype(jnp.float32)
+    out = jax.nn.silu(a) * b if mode == "silu" else a * jax.nn.sigmoid(b)
+    if mask is not None:
+        out = out * mask[:, None].astype(jnp.float32)
+    if residual is not None:
+        out = residual.astype(jnp.float32) + out
+    out = out.astype(jnp.bfloat16)
+    return out.T if channel_major else out
+
+
+def _launch_mgpu_gated_fp8_2d(
+    xa_q: Array,
+    xsa: Float[Array, " M"],
+    wa_q: Array,
+    wsa: Float[Array, " N"],
+    wb_q: Array,
+    wsb: Float[Array, " N"],
+    xb_q: Array | None,
+    xsb: Float[Array, " M"] | None,
+    ba: Float[Array, " N"] | None,
+    bb: Float[Array, " N"] | None,
+    mask: Float[Array, " M"] | None,
+    residual: Float[Array, "M N"] | None,
+    *,
+    mode: Literal["silu", "sigmoid"],
+    channel_major: bool = False,
+) -> Float[Array, "M N"] | Float[Array, "N M"]:
+    m, k = xa_q.shape
+    n, _ = wa_q.shape
+    out_dtype = jnp.bfloat16
+    xsa_f32 = xsa.astype(jnp.float32)
+    xsb_f32 = None if xsb is None else xsb.astype(jnp.float32)
+    wsa_f32 = wsa.astype(jnp.float32)
+    wsb_f32 = wsb.astype(jnp.float32)
+    ba_f32 = None if ba is None else ba.astype(jnp.float32)
+    bb_f32 = None if bb is None else bb.astype(jnp.float32)
+    mask_f32 = None if mask is None else mask.astype(jnp.float32)
+
+    m_pad = -m % _CTA_TILE_M
+    if m_pad:
+        xa_q = jnp.pad(xa_q, [(0, m_pad), (0, 0)])
+        xsa_f32 = jnp.pad(xsa_f32, [(0, m_pad)])
+        if xb_q is not None:
+            xb_q = jnp.pad(xb_q, [(0, m_pad), (0, 0)])
+        if xsb_f32 is not None:
+            xsb_f32 = jnp.pad(xsb_f32, [(0, m_pad)])
+        if mask_f32 is not None:
+            mask_f32 = jnp.pad(mask_f32, [(0, m_pad)])
+        if residual is not None:
+            residual = jnp.pad(residual, [(0, m_pad), (0, 0)])
+    m_padded = m + m_pad
+
+    tile_k = 128 if (k >= 256 and k % 128 == 0) else 64
+    tile_n = 128 if (n % 128 == 0 and n >= 512) else 64
+    dual_in = xb_q is not None
+    m_iters = m_padded // _CTA_TILE_M
+    n_iters = n // tile_n
+    k_iters = k // tile_k
+    max_concurrent_steps = min(2 if dual_in else 3, k_iters)
+
+    swizzle = plgpu.find_swizzle(tile_k * 8)  # float8_e4m3fn is 1 byte
+    transforms = (plgpu.TilingTransform((8, swizzle)), plgpu.SwizzleTransform(swizzle))
+
+    epi_tile_m = _TILE_M
+    epi_tile_n = min(64, tile_n)
+    num_out_slots = tile_n // epi_tile_n
+    out_minor = epi_tile_m if channel_major else epi_tile_n
+    out_swizzle = plgpu.find_swizzle(out_minor * jnp.dtype(out_dtype).itemsize * 8)
+    out_swizzle_elems = out_swizzle // jnp.dtype(out_dtype).itemsize
+    out_transforms = (
+        plgpu.TilingTransform((8, out_swizzle_elems)),
+        plgpu.SwizzleTransform(out_swizzle),
+    )
+    out_smem_shape = (
+        (2, num_out_slots, epi_tile_n, epi_tile_m)
+        if channel_major
+        else (2, num_out_slots, epi_tile_m, epi_tile_n)
+    )
+    out_shape = (n, m_padded) if channel_major else (m_padded, n)
+
+    def kernel_body(
+        xa_gmem,
+        xsa_gmem,
+        wa_gmem,
+        wsa_gmem,
+        wb_gmem,
+        wsb_gmem,
+        xb_gmem,
+        xsb_gmem,
+        ba_gmem,
+        bb_gmem,
+        mask_gmem,
+        res_gmem,
+        out_gmem,
+    ):
+        in_specs = [
+            plgpu.BlockSpec(
+                (_CTA_TILE_M, tile_k), lambda ki: (0, ki), transforms=transforms, memory_space=plgpu.SMEM
+            ),
+            plgpu.BlockSpec(
+                (tile_n, tile_k), lambda ki: (0, ki), transforms=transforms, memory_space=plgpu.SMEM
+            ),
+            plgpu.BlockSpec(
+                (tile_n, tile_k), lambda ki: (0, ki), transforms=transforms, memory_space=plgpu.SMEM
+            ),
+        ]
+        if dual_in:
+            in_specs.append(
+                plgpu.BlockSpec(
+                    (_CTA_TILE_M, tile_k),
+                    lambda ki: (0, ki),
+                    transforms=transforms,
+                    memory_space=plgpu.SMEM,
+                )
+            )
+
+        def get_pipeline(pipeline_body, compute_context):
+            return plgpu.emit_pipeline_warp_specialized(
+                pipeline_body,
+                grid=(k_iters,),
+                memory_registers=40,
+                in_specs=in_specs,
+                wg_axis="wg",
+                num_compute_wgs=2,
+                max_concurrent_steps=max_concurrent_steps,
+                compute_context=compute_context,
+            )
+
+        ignore = lambda *_, **__: None
+        alloc_args = (xa_gmem, wa_gmem, wb_gmem, xb_gmem) if dual_in else (xa_gmem, wa_gmem, wb_gmem)
+
+        @functools.partial(
+            pl.run_scoped,
+            pipeline_allocs=get_pipeline(ignore, ignore).get_allocations(*alloc_args),
+            out_smem=plgpu.SMEM(out_smem_shape, out_dtype, transforms=out_transforms),
+            res_barrier=(
+                None if res_gmem is None else plgpu.Barrier(num_barriers=2 * num_out_slots)
+            ),
+            collective_axes="wg",
+        )
+        def _scope(pipeline_allocs, out_smem, res_barrier):
+            wg_idx = lax.axis_index("wg")
+            wg_m_slice = pl.ds(wg_idx * _TILE_M, _TILE_M)
+
+            @plgpu.nd_loop((m_iters * n_iters,), collective_axes="grid")
+            def _mn_loop(loop_info: plgpu.NDLoopInfo):
+                (lin_idx,) = loop_info.index
+                m_idx, n_idx = plgpu.planar_snake(lin_idx, (m_iters, n_iters), 1, 8)
+                cta_m_slice = pl.ds(m_idx * _CTA_TILE_M, _CTA_TILE_M)
+                cta_n_slice = pl.ds(n_idx * tile_n, tile_n)
+                wg_m_global = pl.ds(m_idx * _CTA_TILE_M + wg_idx * _TILE_M, _TILE_M)
+
+                def compute_context(eval_pipeline):
+                    @functools.partial(
+                        pl.run_scoped,
+                        acc_a=plgpu.ACC((_TILE_M, tile_n), jnp.float32),
+                        acc_b=plgpu.ACC((_TILE_M, tile_n), jnp.float32),
+                    )
+                    def _acc_scope(acc_a, acc_b):
+                        eval_pipeline((acc_a, acc_b))
+                        a = acc_a[...]
+                        b = acc_b[...]
+                        if res_gmem is not None:
+                            plgpu.wait_smem_to_gmem(0, wait_read_only=True)
+                            for epi_ni in range(num_out_slots):
+                                epi_n_slice = slice(epi_ni * epi_tile_n, (epi_ni + 1) * epi_tile_n)
+                                plgpu.copy_gmem_to_smem(
+                                    res_gmem.at[cta_m_slice, cta_n_slice].at[
+                                        wg_m_slice, epi_n_slice
+                                    ],
+                                    out_smem.at[wg_idx, epi_ni],
+                                    res_barrier.at[wg_idx * num_out_slots + epi_ni],
+                                )
+                        xsa_v = plgpu.load(
+                            xsa_gmem.at[wg_m_global], layout=plgpu.Layout.WGMMA.reduce((1,))
+                        )
+                        wsa_v = plgpu.load(
+                            wsa_gmem.at[cta_n_slice], layout=plgpu.Layout.WGMMA.reduce((0,))
+                        )
+                        wsb_v = plgpu.load(
+                            wsb_gmem.at[cta_n_slice], layout=plgpu.Layout.WGMMA.reduce((0,))
+                        )
+                        a = (
+                            a
+                            * lax.broadcast_in_dim(xsa_v, (_TILE_M, tile_n), (0,))
+                            * lax.broadcast_in_dim(wsa_v, (_TILE_M, tile_n), (1,))
+                        )
+                        xsb_v = (
+                            plgpu.load(
+                                xsb_gmem.at[wg_m_global], layout=plgpu.Layout.WGMMA.reduce((1,))
+                            )
+                            if dual_in
+                            else xsa_v
+                        )
+                        b = (
+                            b
+                            * lax.broadcast_in_dim(xsb_v, (_TILE_M, tile_n), (0,))
+                            * lax.broadcast_in_dim(wsb_v, (_TILE_M, tile_n), (1,))
+                        )
+                        if ba_gmem is not None:
+                            ba_v = plgpu.load(
+                                ba_gmem.at[cta_n_slice], layout=plgpu.Layout.WGMMA.reduce((0,))
+                            )
+                            a = a + lax.broadcast_in_dim(ba_v, (_TILE_M, tile_n), (1,))
+                        if bb_gmem is not None:
+                            bb_v = plgpu.load(
+                                bb_gmem.at[cta_n_slice], layout=plgpu.Layout.WGMMA.reduce((0,))
+                            )
+                            b = b + lax.broadcast_in_dim(bb_v, (_TILE_M, tile_n), (1,))
+                        out = jax.nn.silu(a) * b if mode == "silu" else a * jax.nn.sigmoid(b)
+                        if mask_gmem is not None:
+                            mv = plgpu.load(
+                                mask_gmem.at[wg_m_global], layout=plgpu.Layout.WGMMA.reduce((1,))
+                            )
+                            out = out * lax.broadcast_in_dim(mv, (_TILE_M, tile_n), (0,))
+
+                        if res_gmem is None:
+                            out = out.astype(out_dtype)
+                            plgpu.wait_smem_to_gmem(0, wait_read_only=True)
+                            for epi_ni in range(num_out_slots):
+                                epi_n_slice = slice(epi_ni * epi_tile_n, (epi_ni + 1) * epi_tile_n)
+                                if channel_major:
+                                    out_smem.at[wg_idx, epi_ni].T[...] = out[:, epi_n_slice]
+                                    plgpu.commit_smem()
+                                    plgpu.copy_smem_to_gmem(
+                                        out_smem.at[wg_idx, epi_ni],
+                                        out_gmem.at[cta_n_slice, cta_m_slice].at[
+                                            epi_n_slice, wg_m_slice
+                                        ],
+                                    )
+                                else:
+                                    out_smem[wg_idx, epi_ni] = out[:, epi_n_slice]
+                                    plgpu.commit_smem()
+                                    plgpu.copy_smem_to_gmem(
+                                        out_smem.at[wg_idx, epi_ni],
+                                        out_gmem.at[cta_m_slice, cta_n_slice].at[
+                                            wg_m_slice, epi_n_slice
+                                        ],
+                                    )
+                        else:
+                            for epi_ni in range(num_out_slots):
+                                epi_n_slice = slice(epi_ni * epi_tile_n, (epi_ni + 1) * epi_tile_n)
+                                plgpu.barrier_wait(res_barrier.at[wg_idx * num_out_slots + epi_ni])
+                                res_val = out_smem[wg_idx, epi_ni].astype(jnp.float32)
+                                out_smem[wg_idx, epi_ni] = (res_val + out[:, epi_n_slice]).astype(
+                                    out_dtype
+                                )
+                                plgpu.commit_smem()
+                                plgpu.copy_smem_to_gmem(
+                                    out_smem.at[wg_idx, epi_ni],
+                                    out_gmem.at[cta_m_slice, cta_n_slice].at[
+                                        wg_m_slice, epi_n_slice
+                                    ],
+                                )
+
+                if dual_in:
+
+                    def mma_body(idxs, xa_smem, wa_smem, wb_smem, xb_smem, accs):
+                        acc_a, acc_b = accs
+                        plgpu.wgmma(acc_a, xa_smem.at[wg_m_slice], wa_smem.T)
+                        plgpu.wgmma(acc_b, xb_smem.at[wg_m_slice], wb_smem.T)
+                        plgpu.wgmma_wait(0)
+                        return acc_a, acc_b
+
+                    get_pipeline(mma_body, compute_context)(
+                        xa_gmem.at[cta_m_slice, :],
+                        wa_gmem.at[cta_n_slice, :],
+                        wb_gmem.at[cta_n_slice, :],
+                        xb_gmem.at[cta_m_slice, :],
+                        allocations=pipeline_allocs,
+                    )
+                else:
+
+                    def mma_body(idxs, xa_smem, wa_smem, wb_smem, accs):
+                        acc_a, acc_b = accs
+                        plgpu.wgmma(acc_a, xa_smem.at[wg_m_slice], wa_smem.T)
+                        plgpu.wgmma(acc_b, xa_smem.at[wg_m_slice], wb_smem.T)
+                        plgpu.wgmma_wait(0)
+                        return acc_a, acc_b
+
+                    get_pipeline(mma_body, compute_context)(
+                        xa_gmem.at[cta_m_slice, :],
+                        wa_gmem.at[cta_n_slice, :],
+                        wb_gmem.at[cta_n_slice, :],
+                        allocations=pipeline_allocs,
+                    )
+
+        plgpu.wait_smem_to_gmem(0, wait_read_only=True)
+
+    f = plgpu.kernel(
+        kernel_body,
+        out_type=jax.ShapeDtypeStruct(out_shape, out_dtype),
+        grid=(_num_sms(),),
+        grid_names=("grid",),
+        num_threads=3,
+        thread_name="wg",
+        compiler_params=plgpu.CompilerParams(
+            lowering_semantics=plgpu.LoweringSemantics.Warpgroup, approx_math=True
+        ),
+    )
+    out = f(
+        xa_q,
+        xsa_f32,
+        wa_q,
+        wsa_f32,
+        wb_q,
+        wsb_f32,
+        xb_q,
+        xsb_f32,
+        ba_f32,
+        bb_f32,
+        mask_f32,
+        residual,
+    )
+    if m_pad:
+        return out[:, :m] if channel_major else out[:m]
+    return out
+
+
+def _make_fp8_vmap_and_vjp(mode: Literal["silu", "sigmoid"], channel_major: bool):
+    @jax.custom_batching.custom_vmap
+    def primal(xa_q, xsa, wa_q, wsa, wb_q, wsb, xb_q, xsb, ba, bb, mask, residual):
+        return _launch_mgpu_gated_fp8_2d(
+            xa_q,
+            xsa,
+            wa_q,
+            wsa,
+            wb_q,
+            wsb,
+            xb_q,
+            xsb,
+            ba,
+            bb,
+            mask,
+            residual,
+            mode=mode,
+            channel_major=channel_major,
+        )
+
+    @primal.def_vmap
+    def primal_vmap(
+        axis_size, in_batched, xa_q, xsa, wa_q, wsa, wb_q, wsb, xb_q, xsb, ba, bb, mask, residual
+    ):
+        b_xa, b_xsa, b_wa, b_wsa, b_wb, b_wsb, b_xb, b_xsb, b_ba, b_bb, b_m, b_r = in_batched
+        if not (b_wa or b_wsa or b_wb or b_wsb or b_ba or b_bb):
+            bcast = lambda a, b: None if a is None else (a if b else jnp.broadcast_to(a, (axis_size, *a.shape)))
+            xa_b = bcast(xa_q, b_xa)
+            xsa_b = bcast(xsa, b_xsa)
+            m = xa_b.shape[1]
+            xb_b = bcast(xb_q, b_xb)
+            xsb_b = bcast(xsb, b_xsb)
+            m_b = bcast(mask, b_m)
+            r_b = bcast(residual, b_r)
+            out = primal(
+                xa_b.reshape(axis_size * m, xa_b.shape[2]),
+                xsa_b.reshape(axis_size * m),
+                wa_q,
+                wsa,
+                wb_q,
+                wsb,
+                None if xb_b is None else xb_b.reshape(axis_size * m, xb_b.shape[2]),
+                None if xsb_b is None else xsb_b.reshape(axis_size * m),
+                ba,
+                bb,
+                None if m_b is None else m_b.reshape(axis_size * m),
+                None if r_b is None else r_b.reshape(axis_size * m, r_b.shape[2]),
+            )
+            if channel_major:
+                return out.reshape(out.shape[0], axis_size, m).swapaxes(0, 1), True
+            return out.reshape(axis_size, m, -1), True
+        in_axes = tuple(0 if b else None for b in in_batched)
+        return (
+            jax.vmap(
+                functools.partial(_ref_gated_fp8_2d, mode=mode, channel_major=channel_major),
+                in_axes=in_axes,
+            )(xa_q, xsa, wa_q, wsa, wb_q, wsb, xb_q, xsb, ba, bb, mask, residual),
+            True,
+        )
+
+    return primal
+
+
+_MGPU_GATED_FP8_OPS = {
+    (mode, cm): _make_fp8_vmap_and_vjp(mode, cm)
+    for mode in ("silu", "sigmoid")
+    for cm in (False, True)
+}
+
+
+def can_use_mgpu_fp8(
+    xa_q: Array,
+    wa_q: Array,
+    wb_q: Array,
+    *,
+    xb_q: Array | None = None,
+    residual: Array | None = None,
+    channel_major: bool = False,
+) -> bool:
+    """Return True if the Hopper FP8 Mosaic GPU `gated_projection_fp8` handles these shapes."""
+    if not is_supported():
+        return False
+    if xa_q.dtype != jnp.float8_e4m3fn or wa_q.dtype != jnp.float8_e4m3fn or wb_q.dtype != jnp.float8_e4m3fn:
+        return False
+    if xa_q.ndim < 2 or wa_q.ndim != 2 or wb_q.ndim != 2 or wa_q.shape != wb_q.shape:
+        return False
+    if xb_q is not None and (xb_q.shape != xa_q.shape or xb_q.dtype != jnp.float8_e4m3fn):
+        return False
+    if channel_major and residual is not None:
+        return False
+    n, k = wa_q.shape
+    if residual is not None and (
+        residual.shape != (*xa_q.shape[:-1], n) or residual.dtype != jnp.bfloat16
+    ):
+        return False
+    m = xa_q.size // k
+    return m >= _MIN_ROWS and k >= _MIN_K and k % 64 == 0 and n % 64 == 0 and xa_q.shape[-1] == k
+
+
+def gated_projection_fp8(
+    xa_q: Array,
+    xsa: Float[Array, "..."],
+    wa_q: Array,
+    wsa: Float[Array, " N"],
+    wb_q: Array,
+    wsb: Float[Array, " N"],
+    *,
+    xb_q: Array | None = None,
+    xsb: Float[Array, "..."] | None = None,
+    ba: Float[Array, " N"] | None = None,
+    bb: Float[Array, " N"] | None = None,
+    mask: Bool[Array, "..."] | Float[Array, "..."] | None = None,
+    residual: Float[Array, "... N"] | None = None,
+    mode: Literal["silu", "sigmoid"],
+    channel_major: bool = False,
+    use_mosaic_gpu: bool = True,
+) -> Float[Array, "... N"] | Float[Array, "N ..."]:
+    """Compute fused gated dual linear projection from `float8_e4m3fn` inputs + row/col scales."""
+    lead, k = xa_q.shape[:-1], xa_q.shape[-1]
+    n = wa_q.shape[0]
+    m = xa_q.size // k
+    xa_2d = xa_q.reshape(m, k)
+    xsa_1d = xsa.reshape(m)
+    xb_2d = None if xb_q is None else xb_q.reshape(m, xb_q.shape[-1])
+    xsb_1d = None if xsb is None else xsb.reshape(m)
+    mask_1d = None if mask is None else mask.reshape(m).astype(jnp.float32)
+    res_2d = None if residual is None else residual.reshape(m, n)
+
+    if use_mosaic_gpu and can_use_mgpu_fp8(
+        xa_q, wa_q, wb_q, xb_q=xb_q, residual=residual, channel_major=channel_major
+    ):
+        out = _MGPU_GATED_FP8_OPS[(mode, channel_major)](
+            xa_2d, xsa_1d, wa_q, wsa, wb_q, wsb, xb_2d, xsb_1d, ba, bb, mask_1d, res_2d
+        )
+    else:
+        out = _ref_gated_fp8_2d(
+            xa_2d,
+            xsa_1d,
+            wa_q,
+            wsa,
+            wb_q,
+            wsb,
+            xb_2d,
+            xsb_1d,
+            ba,
+            bb,
+            mask_1d,
+            res_2d,
+            mode=mode,
+            channel_major=channel_major,
+        )
+    return out.reshape(n, *lead) if channel_major else out.reshape(*lead, n)

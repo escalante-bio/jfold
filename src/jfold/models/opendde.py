@@ -270,6 +270,7 @@ def autocast[M: eqx.Module](
     diffusion: bool = False,
     confidence: bool = False,
     mosaic_gpu: bool = False,
+    fp8: bool = False,
 ) -> M:
     """Alias for `jfold.model.autocast` on an OpenDDE model: computes linear layers of the
     trunk and the structural token expander and refiner in `dtype`, keeping the input
@@ -283,4 +284,5 @@ def autocast[M: eqx.Module](
         diffusion=diffusion,
         confidence=confidence,
         mosaic_gpu=mosaic_gpu,
+        fp8=fp8,
     )

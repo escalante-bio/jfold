@@ -230,6 +230,22 @@ class PairBias(eqx.Module):
         return jnp.moveaxis(self.linear(self.norm(z)), -1, 0)
 
 
+class FP8Weight(eqx.Module):
+    """Channel-wise `float8_e4m3fn`-quantized linear weight + `float32` scale, precomputed once
+    at model-transform time for Hopper FP8 trunk inference."""
+
+    weight: Array  # [..., out, in] float8_e4m3fn
+    scale: Float[Array, "... out"]  # float32
+    bias: Float[Array, "... out"] | None = None
+
+    @classmethod
+    def from_linear(cls, linear: Linear) -> "FP8Weight":
+        from jfold.mosaic_gpu import quantize_fp8_channel
+
+        wq, sc = quantize_fp8_channel(linear.weight)
+        return cls(weight=wq, scale=sc, bias=linear.bias)
+
+
 class Transition(eqx.Module):
     """Apply a layer norm and then a SwiGLU MLP, as in AF3 Algorithm 11."""
 
@@ -239,14 +255,49 @@ class Transition(eqx.Module):
     linear_out: Linear
     mosaic_gpu: bool = eqx.field(static=True, default=False)
     fused_ab: Linear | None = None
+    fp8_a: FP8Weight | None = None
+    fp8_b: FP8Weight | None = None
 
-    def _precompute_inference(self, mosaic_gpu: bool) -> "Transition":
+    def _precompute_inference(self, mosaic_gpu: bool, *, fp8: bool = False) -> "Transition":
+        use_fp8 = fp8 and mosaic_gpu and self.linear_a.compute_dtype == "bfloat16"
         return dataclasses.replace(
             self,
             fused_ab=fuse_linears(self.linear_a, self.linear_b) if mosaic_gpu else None,
+            fp8_a=FP8Weight.from_linear(self.linear_a) if use_fp8 else None,
+            fp8_b=FP8Weight.from_linear(self.linear_b) if use_fp8 else None,
         )
 
     def __call__(self, x: Float[Array, "... d"]) -> Float[Array, "... d"]:
+        if (
+            self.fp8_a is not None
+            and self.fp8_b is not None
+            and self.mosaic_gpu
+            and self.linear_a.compute_dtype == "bfloat16"
+        ):
+            from jfold.mosaic_gpu import can_use_mgpu_fp8, gated_projection_fp8, layer_norm_fp8
+
+            x_bf16 = x.astype(jnp.bfloat16)
+            if x_bf16.size // x_bf16.shape[-1] >= 4096 and self.linear_a.weight.shape[-1] >= 128:
+                xq, xsc = layer_norm_fp8(
+                    x_bf16,
+                    self.norm.weight,
+                    self.norm.bias,
+                    eps=self.norm.eps,
+                    use_triton=self.norm.mosaic_gpu,
+                )
+                if can_use_mgpu_fp8(xq, self.fp8_a.weight, self.fp8_b.weight):
+                    h = gated_projection_fp8(
+                        xq,
+                        xsc,
+                        self.fp8_a.weight,
+                        self.fp8_a.scale,
+                        self.fp8_b.weight,
+                        self.fp8_b.scale,
+                        ba=self.fp8_a.bias,
+                        bb=self.fp8_b.bias,
+                        mode="silu",
+                    )
+                    return self.linear_out(h)
         x = self.norm(x)
         if self.mosaic_gpu and self.linear_a.compute_dtype == "bfloat16":
             from jfold.mosaic_gpu import can_use_mgpu, gated_projection
