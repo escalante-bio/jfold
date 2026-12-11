@@ -8,7 +8,7 @@ import jax
 import jax.numpy as jnp
 from jaxtyping import Array, Bool, Float, Int
 
-from jfold.nn import Attention, to_float32
+from jfold.nn import Attention, fuse_linears, split_fused, to_float32
 
 
 class Windows(eqx.Module):
@@ -77,20 +77,57 @@ class LocalAttention(eqx.Module):
         kv_x: Float[Array, "N d"],
         bias: Float[Array, "heads NW queries keys"],
         key_mask: Bool[Array, " N"],
+        *,
+        window_index: tuple[Int[Array, "NW keys"], Bool[Array, "NW keys"]] | None = None,
     ) -> Float[Array, "N d"]:
         att = self.attention
-        index, valid = self.windows.key_index(key_mask)
         # Project once per atom before windowing so overlapping key windows do not repeat K/V.
-        q = self.windows.query_blocks(att._heads(att.linear_q(q_x)))
-        k = att._heads(att.linear_k(kv_x))[index]
-        v = att._heads(att.linear_v(kv_x))[index]
-        q, k, v, bias = to_float32((q, k, v, bias))
+        if q_x is kv_x:
+            q, k, v, g = split_fused(
+                fuse_linears(att.linear_q, att.linear_k, att.linear_v, att.linear_g)(q_x),
+                att.linear_q,
+                att.linear_k,
+                att.linear_v,
+                att.linear_g,
+            )
+        else:
+            q, g = split_fused(
+                fuse_linears(att.linear_q, att.linear_g)(q_x), att.linear_q, att.linear_g
+            )
+            k, v = split_fused(
+                fuse_linears(att.linear_k, att.linear_v)(kv_x), att.linear_k, att.linear_v
+            )
+        return self._attend(q, k, v, g, bias, key_mask, window_index=window_index)
+
+    def _attend(
+        self,
+        q: Float[Array, "N d"],
+        k: Float[Array, "N d"],
+        v: Float[Array, "N d"],
+        g: Float[Array, "N d"],
+        bias: Float[Array, "heads NW queries keys"],
+        key_mask: Bool[Array, " N"],
+        *,
+        window_index: tuple[Int[Array, "NW keys"], Bool[Array, "NW keys"]] | None = None,
+    ) -> Float[Array, "N d"]:
+        att = self.attention
+        index, valid = self.windows.key_index(key_mask) if window_index is None else window_index
+        q_w = self.windows.query_blocks(att._heads(q))
+        k_w = att._heads(k)[index]
+        v_w = att._heads(v)[index]
+        if att.flash:
+            q_w = q_w.astype(jnp.bfloat16)
+            k_w = k_w.astype(jnp.bfloat16)
+            v_w = v_w.astype(jnp.bfloat16)
+            bias_w = bias.astype(jnp.bfloat16)
+        else:
+            q_w, k_w, v_w, bias_w = to_float32((q_w, k_w, v_w, bias))
         out = jax.vmap(
             lambda q, k, v, b, m: jax.nn.dot_product_attention(
                 q, k, v, bias=b, mask=m[None, None, :]
             ),
             in_axes=(0, 0, 0, 1, 0),
-        )(q, k, v, bias, valid)
-        out = out.reshape(-1, *out.shape[2:])[: q_x.shape[0]]
-        out = out * att._heads(jax.nn.sigmoid(att.linear_g(q_x)))
+        )(q_w, k_w, v_w, bias_w, valid)
+        out = out.reshape(-1, *out.shape[2:])[: q.shape[0]]
+        out = out * att._heads(jax.nn.sigmoid(g)).astype(out.dtype)
         return att.linear_o(out.reshape(*out.shape[:-2], -1))

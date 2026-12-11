@@ -10,7 +10,7 @@ from equinox.nn import Identity
 from jaxtyping import Array, Bool, Float, Int, PRNGKeyArray
 
 from jfold.blocks.pairformer import PairformerStack
-from jfold.nn import LayerNorm, Linear, SinglesToPair
+from jfold.nn import LayerNorm, Linear, SinglesToPair, to_float32
 from jfold.slots import (
     AbstractConfidenceModule,
     ConfidenceLogits,
@@ -166,7 +166,13 @@ class ConfidenceModule(AbstractConfidenceModule[Features]):
             z = z + pair_features
         z = z + self.singles_to_pair(s_inputs)
         z = z + self.distances(pairwise_distances(rep_coords))
-        s, z = self.stack(s, z, mask, key=key)
+        stack_dtype = self.stack.layers.transition_z.linear_out.compute_dtype
+        if stack_dtype is not None:
+            dt = jnp.dtype(stack_dtype)
+            s, z = self.stack(s.astype(dt), z.astype(dt), mask, key=key)
+            s, z = to_float32((s, z))
+        else:
+            s, z = self.stack(s, z, mask, key=key)
         same_chain = asym_id[:, None] == asym_id[None, :]
         return ConfidenceLogits(
             pae=self.pae(z, same_chain),
@@ -176,3 +182,8 @@ class ConfidenceModule(AbstractConfidenceModule[Features]):
             if self.resolved is None
             else self.resolved(s, atom_to_token, atom_position),
         )
+
+    def _autocast(self, cast):
+        out = cast(self)
+        keep = lambda m: (m.pae, m.pde, m.plddt, m.resolved)
+        return eqx.tree_at(keep, out, keep(self), is_leaf=lambda x: x is None)

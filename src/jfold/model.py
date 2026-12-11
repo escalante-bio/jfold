@@ -11,7 +11,14 @@ from jfold.blocks.confidence import PairHead
 from jfold.blocks.msa import AbstractMSAModule
 from jfold.blocks.pairformer import AbstractPairformer, with_flash_triangle_attention
 from jfold.blocks.templates import TemplateEmbedder
-from jfold.nn import LayerNorm, Linear, keep_dtypes, split_key, to_float32, with_compute_dtype
+from jfold.nn import (
+    LayerNorm,
+    Linear,
+    keep_dtypes,
+    split_key,
+    to_float32,
+    with_compute_dtype,
+)
 from jfold.sampling import StructureSampler, UpstreamSampler
 from jfold.sampling.schedules import Schedule
 from jfold.slots import (
@@ -128,11 +135,15 @@ class StructureModel[F](eqx.Module):
         """Build a structure sampler from the finished trunk `state`, with keyword `changes`
         overriding any upstream sampler setting."""
         context = self.diffusion.prepare(features, inputs, state)
-        settings = self.sampling.settings(num_steps, schedule=schedule)
+        settings = dataclasses.replace(self.sampling.settings(num_steps, schedule=schedule), **changes)
+        gammas = jnp.where(settings.sigmas[1:] > settings.gamma_min, settings.gamma_0, 0.0)
+        t_hats = settings.sigmas[:-1] * (1 + gammas)
+        step_inputs = self.diffusion.step_conditioning(context, t_hats)
         return StructureSampler(
             denoise=eqx.Partial(self.diffusion, context),
             atom_mask=context.atom_mask.astype(jnp.float32),
-            settings=dataclasses.replace(settings, **changes),
+            settings=settings,
+            step_inputs=step_inputs,
         )
 
     def confidence_logits(
@@ -152,7 +163,8 @@ class StructureModel[F](eqx.Module):
 
 
 def _with_flash[M](module: M, flash: bool) -> M:
-    """Set `flash` on every module with a `flash` field (`TriangleAttention`, `ESMC`)."""
+    """Set `flash` on every module with a `flash` field (`TriangleAttention`, `Attention`,
+    `ESMC`)."""
     is_flash = lambda x: (
         isinstance(x, eqx.Module) and any(f.name == "flash" for f in dataclasses.fields(x))
     )
@@ -169,20 +181,34 @@ def autocast[M: eqx.Module](
     *,
     flash: bool = False,
     cast_weights: bool = False,
+    diffusion: bool = False,
+    confidence: bool = False,
 ) -> M:
     """Return `model` with its trunk (and any trunk-precision diffusion pre-refiner, such as
-    OpenDDE's) computing linear layers in `dtype`, keeping the input embedder, diffusion
-    denoiser, distogram and confidence head in float32.
+    OpenDDE's) computing linear layers in `dtype`, keeping the input embedder and distogram
+    in float32. The diffusion denoiser and confidence module stay in float32 unless
+    `diffusion` / `confidence` are True (keeping 3D coordinate boundaries and final confidence
+    logit readouts in float32).
 
-    With `flash`, triangle attention and ESMC attention run with cuDNN's flash attention in
-    bfloat16. With `cast_weights`, linear weights in those parts are also stored in `dtype`
-    to halve their device memory."""
+    With `flash`, triangle attention, `Attention` (including the diffusion transformer) and
+    ESMC attention run with cuDNN's flash attention in bfloat16 (and `LocalAttention` runs in
+    bfloat16). With `cast_weights`, linear weights in those parts are also stored in `dtype`
+    to halve their device memory. For fused modules and Hopper (SM90) / Blackwell (SM100)
+    BF16/FP8 Mosaic GPU kernels, use `jfold.accelerate`."""
     cast = lambda p: _with_flash(with_compute_dtype(p, dtype, cast_weights=cast_weights), flash)
     if not isinstance(model, StructureModel):
         return cast(model)
+    conf = (
+        model.confidence._autocast(cast)
+        if confidence and model.confidence is not None
+        else model.confidence
+    )
     return dataclasses.replace(
         model,
         trunk_init=cast(model.trunk_init),
         trunk=cast(model.trunk),
-        diffusion=model.diffusion._autocast(cast),
+        diffusion=None
+        if model.diffusion is None
+        else model.diffusion._autocast(cast, diffusion=diffusion),
+        confidence=conf,
     )

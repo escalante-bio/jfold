@@ -7,7 +7,10 @@ from collections.abc import Callable, Sequence
 import equinox as eqx
 import jax
 import jax.numpy as jnp
+import numpy as np
 from jaxtyping import Array, Bool, Float, PRNGKeyArray
+
+FLASH_ALIGN = 16  # cuDNN's backward pass needs sequence lengths that are multiples of 16
 
 
 class Linear(eqx.Module):
@@ -50,6 +53,34 @@ def with_compute_dtype[M](module: M, dtype: str | None, *, cast_weights: bool = 
         return dataclasses.replace(x, compute_dtype=dtype)
 
     return jax.tree.map(convert, module, is_leaf=is_linear)
+
+
+def fuse_linears(*linears: Linear) -> Linear:
+    """Combine `Linear` layers that share an input into one projection along the output axis.
+
+    Works on both unstacked `[out, in]` and stacked `[..., out, in]` weights."""
+    weight = jnp.concatenate([layer.weight for layer in linears], axis=-2)
+    present_biases = [layer.bias for layer in linears if layer.bias is not None]
+    if present_biases:
+        bias_dtype = jnp.result_type(*(b.dtype for b in present_biases))
+        biases = [
+            layer.bias.astype(bias_dtype)
+            if layer.bias is not None
+            else jnp.zeros(layer.weight.shape[:-1], dtype=bias_dtype)
+            for layer in linears
+        ]
+        # Barrier prevents XLA's GPU Triton GEMM fusion from trying to tile a concatenated bias
+        # whose sub-operand width does not divide the Triton tile size (e.g. 768 % 1024 != 0).
+        bias = jax.lax.optimization_barrier(jnp.concatenate(biases, axis=-1))
+    else:
+        bias = None
+    return Linear(weight=weight, bias=bias, compute_dtype=linears[0].compute_dtype)
+
+
+def split_fused(y: Float[Array, "... out"], *linears: Linear) -> list[Float[Array, "..."]]:
+    """Split the output of `fuse_linears(*linears)(x)` back into per-linear outputs."""
+    splits = np.cumsum([layer.weight.shape[-2] for layer in linears[:-1]]).tolist()
+    return jnp.split(y, splits, axis=-1)
 
 
 def at_least_float32(x: Array) -> Array:
@@ -95,7 +126,7 @@ def keep_dtypes[T](new: T, old: T) -> T:
 class Attention(eqx.Module):
     """Return gated multi-head attention
     `linear_o(softmax(q kᵀ / √c + bias) v * sigmoid(linear_g(q_x)))` over the keys in
-    `key_mask`."""
+    `key_mask`. With `flash`, attention runs with cuDNN's flash attention in bfloat16."""
 
     linear_q: Linear
     linear_k: Linear
@@ -103,25 +134,80 @@ class Attention(eqx.Module):
     linear_g: Linear
     linear_o: Linear
     num_heads: int = eqx.field(static=True)
+    flash: bool = eqx.field(static=True, default=False)
 
     def __call__(
         self,
         q_x: Float[Array, "q d"],
         kv_x: Float[Array, "k d"],
         bias: Float[Array, "heads q k"] | None,
-        key_mask: Bool[Array, " k"],
+        key_mask: Bool[Array, " k"] | None = None,
     ) -> Float[Array, "q d"]:
-        # In at least float32, as upstream's attention does even under autocast.
-        q, k, v, bias = to_float32(
-            (
-                self._heads(self.linear_q(q_x)),
-                self._heads(self.linear_k(kv_x)),
-                self._heads(self.linear_v(kv_x)),
-                bias,
-            )
+        return self._attend(
+            self.linear_q(q_x),
+            self.linear_k(kv_x),
+            self.linear_v(kv_x),
+            self.linear_g(q_x),
+            bias,
+            key_mask,
         )
-        o = jax.nn.dot_product_attention(q, k, v, bias=bias, mask=key_mask[None, None, :])
-        o = o * self._heads(jax.nn.sigmoid(self.linear_g(q_x)))
+
+    def _attend(
+        self,
+        q: Float[Array, "q d"],
+        k: Float[Array, "k d"],
+        v: Float[Array, "k d"],
+        g: Float[Array, "q d"],
+        bias: Float[Array, "heads q k"] | None,
+        key_mask: Bool[Array, " k"] | None,
+    ) -> Float[Array, "q d"]:
+        if self.flash:
+            q_len, k_len = q.shape[0], k.shape[0]
+            q_h = self._heads(q).astype(jnp.bfloat16)
+            k_h = self._heads(k).astype(jnp.bfloat16)
+            v_h = self._heads(v).astype(jnp.bfloat16)
+            head_dim = q_h.shape[-1]
+            use_cudnn = head_dim % 8 == 0 and head_dim <= 128
+            min_bias = jnp.finfo(jnp.bfloat16).min / 2
+            if use_cudnn:
+                q_pad, k_pad = -q_len % FLASH_ALIGN, -k_len % FLASH_ALIGN
+                if q_pad:
+                    q_h = jnp.pad(q_h, [(0, q_pad), (0, 0), (0, 0)])
+                if k_pad:
+                    k_h = jnp.pad(k_h, [(0, k_pad), (0, 0), (0, 0)])
+                    v_h = jnp.pad(v_h, [(0, k_pad), (0, 0), (0, 0)])
+                if bias is not None:
+                    b = bias.astype(jnp.bfloat16)
+                    if q_pad or k_pad:
+                        b = jnp.pad(b, [(0, 0), (0, q_pad), (0, k_pad)])
+                    if key_mask is not None:
+                        km = jnp.pad(key_mask, (0, k_pad)) if k_pad else key_mask
+                        b = jnp.where(km[None, None, :], b, min_bias)
+                    elif k_pad:
+                        b = b.at[:, :, k_len:].set(min_bias)
+                elif key_mask is not None or k_pad:
+                    km = (
+                        jnp.pad(key_mask, (0, k_pad))
+                        if key_mask is not None
+                        else jnp.arange(k_len + k_pad) < k_len
+                    )
+                    b = jnp.where(km[None, None, :], jnp.bfloat16(0.0), min_bias)
+                else:
+                    b = None
+                o = jax.nn.dot_product_attention(q_h, k_h, v_h, bias=b, implementation="cudnn")
+                if q_pad:
+                    o = o[:q_len]
+            else:
+                b = None if bias is None else bias.astype(jnp.bfloat16)
+                mask = None if key_mask is None else key_mask[None, None, :]
+                o = jax.nn.dot_product_attention(q_h, k_h, v_h, bias=b, mask=mask)
+            o = o * self._heads(jax.nn.sigmoid(g)).astype(o.dtype)
+            return self.linear_o(o.reshape(*o.shape[:-2], -1))
+        # In at least float32, as upstream's attention does even under autocast.
+        q_h, k_h, v_h, bias_f = to_float32((self._heads(q), self._heads(k), self._heads(v), bias))
+        mask = None if key_mask is None else key_mask[None, None, :]
+        o = jax.nn.dot_product_attention(q_h, k_h, v_h, bias=bias_f, mask=mask)
+        o = o * self._heads(jax.nn.sigmoid(g))
         return self.linear_o(o.reshape(*o.shape[:-2], -1))
 
     def _heads(self, x: Float[Array, "n d"]) -> Float[Array, "n heads c"]:
@@ -249,6 +335,7 @@ def scan_layers[C, M: eqx.Module](
     layers: M,
     *,
     key: PRNGKeyArray | None = None,
+    unroll: int | bool = 1,
 ) -> C:
     """Apply `f(layer, carry, key)` for each layer of a stacked module, with a key per
     layer and activations recomputed on the backward pass."""
@@ -261,4 +348,4 @@ def scan_layers[C, M: eqx.Module](
         layer, k = layer_and_key
         return keep_dtypes(f(eqx.combine(layer, static), carry, k), carry), None
 
-    return jax.lax.scan(body, carry, (arrays, keys))[0]
+    return jax.lax.scan(body, carry, (arrays, keys), unroll=unroll)[0]

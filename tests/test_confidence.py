@@ -418,3 +418,42 @@ def test_distogram_head_matches_reference(case):
     with torch.no_grad():
         ref = run(module, t(z))
     assert rel_err(convert(module)(jnp.array(z)), ref) < 1e-5
+
+
+@pytest.mark.skipif(jax.default_backend() != "gpu", reason="cuDNN flash attention needs a GPU")
+def test_confidence_autocast_flag():
+    """Check `autocast(..., confidence=True)` casts the confidence Pairformer stack while
+    keeping final logit readouts in float32, and `confidence=False` leaves it untouched."""
+    from jfold.model import StructureModel, autocast
+
+    module, _, convert, *extra = _opendde()
+    widths = extra[0] if extra else {}
+    randomize(module, seed=0)
+    ours = convert(module)
+    dummy = StructureModel(
+        input_embedder=None,
+        trunk_init=None,
+        trunk=None,
+        diffusion=None,
+        distogram=None,
+        confidence=ours,
+    )
+
+    off = autocast(dummy, "bfloat16", flash=True, cast_weights=True, confidence=False).confidence
+    assert off.stack.layers.transition_z.linear_a.compute_dtype is None
+    assert not off.stack.layers.tri_att_start.flash
+
+    fast = autocast(dummy, "bfloat16", flash=True, cast_weights=True, confidence=True).confidence
+    assert fast.stack.layers.transition_z.linear_a.compute_dtype == "bfloat16"
+    assert fast.stack.layers.tri_att_start.flash
+    assert fast.pae.linear.compute_dtype is None
+    assert fast.pde.linear.compute_dtype is None
+
+    x = make_inputs(NUM_TOKENS, seed=1, **widths)
+    mask = jnp.ones(NUM_TOKENS, bool)
+    ref = _forward(ours, _arrays(x), mask, None)
+    got = _forward(fast, _arrays(x), mask, None)
+    assert got.pae.dtype == jnp.float32 and got.plddt.dtype == jnp.float32
+    assert rel_err(got.pae, ref.pae) < 5e-2
+    assert rel_err(got.plddt, ref.plddt) < 5e-2
+    assert_finite((got.pae, got.plddt))

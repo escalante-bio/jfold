@@ -2,12 +2,13 @@
 the trunk output."""
 
 import equinox as eqx
+import jax
 import jax.numpy as jnp
 from equinox.nn import Identity
-from jaxtyping import Array, Bool, Float
+from jaxtyping import Array, Bool, Float, Int
 
 from jfold.blocks.atoms import AtomAttentionDecoder, AtomAttentionEncoder, Atoms
-from jfold.blocks.diffusion import DiffusionTransformer
+from jfold.blocks.diffusion import DiffusionTransformer, LayerModulations
 from jfold.nn import LayerNorm, Linear, Transition
 from jfold.slots import AbstractDiffusionModule, Features, TrunkInputs, TrunkState
 
@@ -107,9 +108,16 @@ class DiffusionContext(eqx.Module):
     atoms: Atoms
     queries: Float[Array, "N Ca"]
     atom_single: Float[Array, "N Ca"]
-    encoder_biases: Float[Array, "Le heads NW queries keys"]
-    token_biases: Float[Array, "Lt heads T T"]
-    decoder_biases: Float[Array, "Ld heads NW queries keys"]
+    encoder_biases: Float[Array, "Le heads NW queries keys"] | tuple[Array, ...]
+    token_biases: Float[Array, "Lt heads T T"] | tuple[Array, ...]
+    decoder_biases: Float[Array, "Ld heads NW queries keys"] | tuple[Array, ...]
+    encoder_modulations: LayerModulations | tuple[LayerModulations, ...] | None = None
+    decoder_modulations: LayerModulations | tuple[LayerModulations, ...] | None = None
+    window_index: tuple[Int[Array, "NW keys"], Bool[Array, "NW keys"]] | None = None
+    token_biases_masked: bool = eqx.field(static=True, default=False)
+    token_biases_log2e: bool = eqx.field(static=True, default=False)
+    atom_biases_masked: bool = eqx.field(static=True, default=False)
+    atom_biases_log2e: bool = eqx.field(static=True, default=False)
 
     @property
     def atom_mask(self) -> Bool[Array, " N"]:
@@ -152,31 +160,70 @@ class DiffusionModule(AbstractDiffusionModule[Features]):
         z_trunk: Float[Array, "T T Cz"],
         relative_position_features: Float[Array, "T T R"],
         token_mask: Bool[Array, " T"],
+        *,
+        extra_token_bias: Float[Array, "... T T"] | None = None,
     ) -> DiffusionContext:
         """Compute the denoising context from arrays, for any kind of token."""
         relative_positions = self.relative_positions(relative_position_features)
         z = self.conditioning.pair(z_trunk, relative_positions)
         q, c, p = self.encoder.condition(atoms, s_trunk, z)
+        token_biases, token_biases_masked, token_biases_log2e = (
+            self.transformer.prepare_token_biases(z, token_mask, extra_bias=extra_token_bias)
+        )
+        window_index = (
+            self.encoder.transformer.window_index(atoms.mask)
+            if self.encoder.transformer.windows == self.decoder.transformer.windows
+            else None
+        )
+        encoder_biases, enc_masked, enc_log2e = self.encoder.transformer.prepare_atom_biases(
+            p, atoms.mask, window_index
+        )
+        decoder_biases, dec_masked, dec_log2e = self.decoder.transformer.prepare_atom_biases(
+            p, atoms.mask, window_index
+        )
         return DiffusionContext(
             s_base=self.conditioning.single_base(s_trunk, s_inputs),
             token_mask=token_mask,
             atoms=atoms,
             queries=q,
             atom_single=c,
-            encoder_biases=self.encoder.transformer.pair_biases(p),
-            token_biases=self.transformer.pair_biases(z),
-            decoder_biases=self.decoder.transformer.pair_biases(p),
+            encoder_biases=encoder_biases,
+            token_biases=token_biases,
+            decoder_biases=decoder_biases,
+            encoder_modulations=self.encoder.transformer.modulations(c),
+            decoder_modulations=self.decoder.transformer.modulations(c),
+            window_index=window_index,
+            token_biases_masked=token_biases_masked,
+            token_biases_log2e=token_biases_log2e,
+            atom_biases_masked=enc_masked and dec_masked,
+            atom_biases_log2e=enc_log2e and dec_log2e,
         )
+
+    def step_conditioning(
+        self, context: DiffusionContext, t_hats: Float[Array, " S"]
+    ) -> tuple[Float[Array, "S T Cs"], Float[Array, "S T Ct"]]:
+        """Precompute the noise-conditioned single and its token projection across all steps."""
+
+        def one(t):
+            s = self.conditioning.single_step(context.s_base, t)
+            return s, self.linear_s(self.norm_s(s))
+
+        return jax.vmap(one)(t_hats)
 
     def __call__(
         self,
         context: DiffusionContext,
         x_noisy: Float[Array, "N 3"],
         t: Float[Array, ""],
+        step_cond: tuple[Float[Array, "T Cs"], Float[Array, "T Ct"]] | None = None,
     ) -> Float[Array, "N 3"]:
         """Return the denoised positions at noise level `t`."""
         atoms, sigma_data = context.atoms, self.sigma_data
-        s = self.conditioning.single_step(context.s_base, t)
+        if step_cond is None:
+            s = self.conditioning.single_step(context.s_base, t)
+            s_proj = self.linear_s(self.norm_s(s))
+        else:
+            s, s_proj = step_cond
         r = edm_in(x_noisy, t, sigma_data)
         a, q = self.encoder(
             context.queries,
@@ -186,9 +233,20 @@ class DiffusionModule(AbstractDiffusionModule[Features]):
             atoms.mask,
             context.token_mask.shape[0],
             r,
+            modulations=context.encoder_modulations,
+            window_index=context.window_index,
+            pre_masked=context.atom_biases_masked,
+            bias_is_log2e=context.atom_biases_log2e,
         )
-        a = a + self.linear_s(self.norm_s(s))
-        a = self.transformer(a, s, context.token_biases, context.token_mask)
+        a = a + s_proj
+        a = self.transformer(
+            a,
+            s,
+            context.token_biases,
+            context.token_mask,
+            pre_masked=context.token_biases_masked,
+            bias_is_log2e=context.token_biases_log2e,
+        )
         r_update = self.decoder(
             self.norm_a(a),
             q,
@@ -196,5 +254,18 @@ class DiffusionModule(AbstractDiffusionModule[Features]):
             context.decoder_biases,
             atoms.atom_to_token,
             atoms.mask,
+            modulations=context.decoder_modulations,
+            window_index=context.window_index,
+            pre_masked=context.atom_biases_masked,
+            bias_is_log2e=context.atom_biases_log2e,
         )
         return edm_out(x_noisy, r_update, t, sigma_data)
+
+    def _autocast(self, cast, *, diffusion: bool = False):
+        if not diffusion:
+            return self
+        out = cast(self)
+        # Keep the 3D coordinate input/output projections in float32 so small final
+        # denoising steps are not quantized to bfloat16's 7-bit mantissa.
+        keep = lambda d: (d.encoder.linear_r, d.decoder.linear_out)
+        return eqx.tree_at(keep, out, keep(self), is_leaf=lambda x: x is None)

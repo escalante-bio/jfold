@@ -39,13 +39,18 @@ class TriangleMultiplication(eqx.Module):
     outgoing: bool = eqx.field(static=True)
 
     def __call__(
-        self, z: Float[Array, "T T Cz"], pair_mask: Bool[Array, "T T"]
+        self,
+        z: Float[Array, "T T Cz"],
+        pair_mask: Bool[Array, "T T"],
+        *,
+        residual: Float[Array, "T T Cz"] | None = None,
     ) -> Float[Array, "T T Cz"]:
         z = self.norm_in(z)
         ab = self.linear_p(z) * jax.nn.sigmoid(self.linear_g(z)) * pair_mask[..., None]
         a, b = jnp.split(ab, 2, axis=-1)
         x = jnp.einsum("ikc,jkc->ijc" if self.outgoing else "kic,kjc->ijc", a, b)
-        return self.linear_out(self.norm_out(x)) * jax.nn.sigmoid(self.linear_out_g(z))
+        out = self.linear_out(self.norm_out(x)) * jax.nn.sigmoid(self.linear_out_g(z))
+        return out if residual is None else residual + out
 
 
 class TriangleAttention(eqx.Module):
@@ -60,8 +65,14 @@ class TriangleAttention(eqx.Module):
     flash: bool = eqx.field(default=False, static=True)
 
     def __call__(
-        self, z: Float[Array, "T T Cz"], pair_mask: Bool[Array, "T T"]
+        self,
+        z: Float[Array, "T T Cz"],
+        pair_mask: Bool[Array, "T T"],
+        *,
+        transpose: bool = False,
     ) -> Float[Array, "T T Cz"]:
+        if transpose:
+            return jnp.swapaxes(self(jnp.swapaxes(z, 0, 1), pair_mask.T), 0, 1)
         z = self.norm(z)
         bias = jnp.moveaxis(self.linear_bias(z), -1, 0)  # [heads, T, T], shared by all rows
         if self.flash:
@@ -109,17 +120,27 @@ def _flash_rows(
     padded tokens then attend to the real keys, which keeps them finite. The token axis is
     padded to a multiple of `FLASH_ALIGN`, with those keys masked the same way."""
     num = rows.shape[1]
-    padding = -num % FLASH_ALIGN
     heads = attention._heads
-    bf16 = lambda x: jnp.pad(x.astype(jnp.bfloat16), [(0, 0), (0, padding), (0, 0), (0, 0)])
-    q, k, v = (
-        bf16(heads(f(rows))) for f in (attention.linear_q, attention.linear_k, attention.linear_v)
-    )
-    keys = jnp.pad(mask.any(0), (0, padding))
-    bias = jnp.pad(bias.astype(jnp.bfloat16), [(0, 0), (0, padding), (0, padding)])
-    bias = jnp.where(keys, bias, jnp.finfo(jnp.bfloat16).min / 2)[None]
-    o = _cudnn_attention(q, k, v, bias)[:, :num]
-    o = o * heads(jax.nn.sigmoid(attention.linear_g(rows)))
+    min_bias = jnp.finfo(jnp.bfloat16).min / 2
+    padding = -num % FLASH_ALIGN
+    if padding:
+        bf16 = lambda x: jnp.pad(x.astype(jnp.bfloat16), [(0, 0), (0, padding), (0, 0), (0, 0)])
+        q_h, k_h, v_h = (
+            bf16(heads(f(rows)))
+            for f in (attention.linear_q, attention.linear_k, attention.linear_v)
+        )
+        keys = jnp.pad(mask.any(0), (0, padding))
+        bias_p = jnp.pad(bias.astype(jnp.bfloat16), [(0, 0), (0, padding), (0, padding)])
+        bias_p = jnp.where(keys, bias_p, min_bias)[None]
+        o = _cudnn_attention(q_h, k_h, v_h, bias_p)[:, :num]
+    else:
+        q_h, k_h, v_h = (
+            heads(f(rows)).astype(jnp.bfloat16)
+            for f in (attention.linear_q, attention.linear_k, attention.linear_v)
+        )
+        bias_p = jnp.where(mask.any(0), bias.astype(jnp.bfloat16), min_bias)[None]
+        o = _cudnn_attention(q_h, k_h, v_h, bias_p)
+    o = o * heads(jax.nn.sigmoid(attention.linear_g(rows))).astype(o.dtype)
     return attention.linear_o(o.reshape(*o.shape[:-2], -1))
 
 
@@ -257,6 +278,10 @@ class SingleUpdate(eqx.Module):
         return self.post_norm(s)
 
 
+def _no_dropout(dropout: Dropout | Identity) -> bool:
+    return isinstance(dropout, Identity) or bool(dropout.inference) or dropout.rate == 0
+
+
 class PairformerLayer(eqx.Module):
     """One Pairformer block (AF3 Algorithm 17), which returns the single unchanged if
     `single` is None."""
@@ -281,11 +306,20 @@ class PairformerLayer(eqx.Module):
     ) -> tuple[Float[Array, "T Cs"] | None, Float[Array, "T T Cz"]]:
         k1, k2, k3, k4 = split_key(key, 4)
         pair_mask = _pair_mask(mask)
-        z = z + self.dropout_row(self.tri_mul_out(z, pair_mask), key=k1)
-        z = z + self.dropout_row(self.tri_mul_in(z, pair_mask), key=k2)
-        z = z + self.dropout_row(self.tri_att_start(z, pair_mask), key=k3)
-        end = jnp.swapaxes(self.tri_att_end(jnp.swapaxes(z, 0, 1), pair_mask.T), 0, 1)
-        z = z + self.dropout_column(end, key=k4)
+        if _no_dropout(self.dropout_row):
+            z = self.tri_mul_out(z, pair_mask, residual=z)
+            z = self.tri_mul_in(z, pair_mask, residual=z)
+            z = z + self.tri_att_start(z, pair_mask)
+        else:
+            z = z + self.dropout_row(self.tri_mul_out(z, pair_mask), key=k1)
+            z = z + self.dropout_row(self.tri_mul_in(z, pair_mask), key=k2)
+            z = z + self.dropout_row(self.tri_att_start(z, pair_mask), key=k3)
+        if _no_dropout(self.dropout_column):
+            z = z + self.tri_att_end(z, pair_mask, transpose=True)
+        else:
+            z = z + self.dropout_column(
+                self.tri_att_end(z, pair_mask, transpose=True), key=k4
+            )
         z = z + self.transition_z(z)
         return (s if self.single is None else self.single(s, z, mask, bias)), z
 
@@ -310,8 +344,12 @@ class PairMixerLayer(eqx.Module):
     ) -> tuple[Float[Array, "T Cs"] | None, Float[Array, "T T Cz"]]:
         k1, k2 = split_key(key)
         pair_mask = _pair_mask(mask)
-        z = z + self.dropout_row(self.tri_mul_out(z, pair_mask), key=k1)
-        z = z + self.dropout_row(self.tri_mul_in(z, pair_mask), key=k2)
+        if _no_dropout(self.dropout_row):
+            z = self.tri_mul_out(z, pair_mask, residual=z)
+            z = self.tri_mul_in(z, pair_mask, residual=z)
+        else:
+            z = z + self.dropout_row(self.tri_mul_out(z, pair_mask), key=k1)
+            z = z + self.dropout_row(self.tri_mul_in(z, pair_mask), key=k2)
         z = z + self.transition_z(z)
         return (s if self.single is None else self.single(s, z, mask, bias)), z
 
@@ -334,6 +372,7 @@ class PairformerStack(AbstractPairformer):
     """Identical `PairformerLayer`s or `PairMixerLayer`s, stacked and scanned."""
 
     layers: PairformerLayer | PairMixerLayer
+    unroll: int = eqx.field(static=True, default=1)
 
     def __call__(
         self,
@@ -347,4 +386,4 @@ class PairformerStack(AbstractPairformer):
         def step(layer, carry, k):
             return layer(*carry, mask, bias, key=k)
 
-        return scan_layers(step, (s, z), self.layers, key=key)
+        return scan_layers(step, (s, z), self.layers, key=key, unroll=self.unroll)

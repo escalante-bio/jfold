@@ -10,7 +10,15 @@ from equinox.nn import Identity
 from jaxtyping import Array, Bool, Float, Int, PRNGKeyArray
 
 from jfold.blocks.pairformer import PairformerLayer, PairMixerLayer
-from jfold.nn import Dropout, LayerNorm, Linear, Transition, scan_layers, softmax, split_key
+from jfold.nn import (
+    Dropout,
+    LayerNorm,
+    Linear,
+    Transition,
+    scan_layers,
+    softmax,
+    split_key,
+)
 
 
 class PairWeightedAveraging(eqx.Module):
@@ -120,12 +128,13 @@ class MSALayer(eqx.Module):
         key: PRNGKeyArray | None = None,
     ) -> tuple[Float[Array, "S T Cm"], Float[Array, "T T Cz"]]:
         k_msa, k_pair = split_key(key)
+        z_dtype = z.dtype
         if self.outer_product_first:
-            z = z + self.outer_product_mean(m, msa_mask)
+            z = (z + self.outer_product_mean(m, msa_mask)).astype(z_dtype)
         if self.msa is not None:
             m = self.msa(m, z, mask, key=k_msa)
         if not self.outer_product_first:
-            z = z + self.outer_product_mean(m, msa_mask)
+            z = (z + self.outer_product_mean(m, msa_mask)).astype(z_dtype)
         _, z = self.pair(None, z, mask, key=k_pair)
         return m, z
 
@@ -175,6 +184,7 @@ class MSAModule(AbstractMSAModule):
     max_rows: int | None = eqx.field(static=True, default=DEFAULT_MAX_ROWS)
     keep_query: bool = eqx.field(static=True, default=True)
     min_rows: int | None = eqx.field(static=True, default=None)
+    unroll: int = eqx.field(static=True, default=1)
 
     def draw_rows(
         self, msa_mask: Bool[Array, "S T"], key: PRNGKeyArray | None
@@ -217,7 +227,7 @@ class MSAModule(AbstractMSAModule):
             return layer(*carry, msa_mask, mask, key=k)
 
         if self.layers is not None:
-            m, z = scan_layers(step, (m, z), self.layers, key=k_layers)
+            m, z = scan_layers(step, (m, z), self.layers, key=k_layers, unroll=self.unroll)
         if self.last is not None:
             m, z = self.last(m, z, msa_mask, mask, key=k_last)
         return m, z

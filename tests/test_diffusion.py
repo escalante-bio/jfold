@@ -163,3 +163,38 @@ def test_pair_biases_match_each_layer(compute_dtype, affine, shape):
     out = transformer.pair_biases(z)
     assert out.shape == (layers, heads, *shape) and out.dtype == expected.dtype
     assert rel_err(out, expected) < (1e-5 if compute_dtype is None else 2e-2)
+
+
+@pytest.mark.skipif(jax.default_backend() != "gpu", reason="cuDNN flash attention needs a GPU")
+@pytest.mark.parametrize("padding", [0, 3], ids=["unpadded", "padded"])
+@pytest.mark.parametrize("case", ["opendde", "openfold3", "boltz2"])
+def test_diffusion_transformer_autocast_flash_and_vmap(case, padding):
+    """Check bfloat16 + flash cuDNN attention, precomputed modulations and vmap over samples."""
+    from jfold.model import autocast
+
+    module, _, convert = CASES[case]()
+    randomize(module, seed=0)
+    ref_model = convert(module)
+    fast_model = autocast(ref_model, "bfloat16", flash=True, cast_weights=True)
+    assert fast_model.layers.attention.attention.flash
+    assert fast_model.layers.attention.attention.linear_q.weight.dtype == jnp.bfloat16
+
+    k = jax.random.split(jax.random.key(3), 3)
+    a_in = pad(jax.random.normal(k[0], (NUM_TOKENS, C_A)), padding, axes=(0,))
+    s_in = pad(jax.random.normal(k[1], (NUM_TOKENS, C_S)), padding, axes=(0,))
+    z_in = pad(jax.random.normal(k[2], (NUM_TOKENS, NUM_TOKENS, C_Z)), padding, axes=(0, 1))
+    token_mask = mask(NUM_TOKENS, padding)
+
+    ref_out = _forward(ref_model, a_in, s_in, z_in, token_mask)
+    fast_out = _forward(fast_model, a_in, s_in, z_in, token_mask)
+    assert rel_err(fast_out[:NUM_TOKENS], ref_out[:NUM_TOKENS]) < 5e-2
+
+    # Batched over samples sharing `s`, `biases` and `mask` (as in multi-sample diffusion).
+    a_batch = jnp.stack([a_in, -0.5 * a_in, 0.7 * a_in])
+    biases = fast_model.pair_biases(z_in)
+    mods = fast_model.modulations(s_in)
+    batched_out = eqx.filter_jit(
+        lambda m, ab: jax.vmap(lambda a: m(a, s_in, biases, token_mask, modulations=mods))(ab)
+    )(fast_model, a_batch)
+    assert rel_err(batched_out[0, :NUM_TOKENS], fast_out[:NUM_TOKENS]) < 1e-2
+    assert_finite((fast_out, batched_out, _input_grads(fast_model, a_in, s_in, z_in, token_mask, NUM_TOKENS)))

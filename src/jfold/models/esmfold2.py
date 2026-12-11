@@ -143,6 +143,7 @@ class SlidingWindowAttention(eqx.Module):
     num_heads: int = eqx.field(static=True)
     half_window: int = eqx.field(static=True)
     block: int = eqx.field(static=True, default=32)  # queries per block
+    flash: bool = eqx.field(static=True, default=False)
 
     def window_index(self, mask: Bool[Array, " N"]) -> SlidingWindowIndex:
         """Precompute the real-first atom permutation and sliding-window indices for `mask`."""
@@ -170,6 +171,8 @@ class SlidingWindowAttention(eqx.Module):
         q = _rotate(_rms_norm(heads(self.linear_q(x))), cos, sin)
         k = _rotate(_rms_norm(heads(self.linear_k(x))), cos, sin)
         v = heads(self.linear_v(x))
+        if self.flash and self.linear_q.compute_dtype == "bfloat16":
+            q, k, v = q.astype(jnp.bfloat16), k.astype(jnp.bfloat16), v.astype(jnp.bfloat16)
         w = self.window_index(mask) if window_index is None else window_index
         # Sort real atoms first, keeping their order, so that windows count only real atoms.
         q, k, v = q[w.order], k[w.order], v[w.order]
@@ -177,7 +180,7 @@ class SlidingWindowAttention(eqx.Module):
         out = jax.vmap(lambda q, k, v, a: jax.nn.dot_product_attention(q, k, v, mask=a[None]))(
             windows.query_blocks(q), k[w.index], v[w.index], w.allowed
         )
-        out = out.reshape(-1, x.shape[-1])[: x.shape[0]][w.inv_order]
+        out = out.reshape(-1, x.shape[-1])[: x.shape[0]][w.inv_order].astype(x.dtype)
         return self.linear_o(out * jax.nn.sigmoid(self.linear_g(x)))
 
 
@@ -241,7 +244,7 @@ class AtomContext(eqx.Module):
 
     single: Float[Array, "N Ca"]
     rope: tuple[Float[Array, "N R"], Float[Array, "N R"]]
-    modulations: Float[Array, "layers N 6Ca"]
+    modulations: Float[Array, "layers N 6Ca"] | tuple[Array, ...]
     window_index: SlidingWindowIndex
 
 
@@ -342,7 +345,9 @@ class DiffusionContext(eqx.Module):
     atoms: Atoms
     encoder: AtomContext
     decoder: AtomContext
-    token_biases: Float[Array, "L heads T T"]
+    token_biases: Float[Array, "L heads T T"] | tuple[Array, ...]
+    token_biases_masked: bool = eqx.field(static=True, default=False)
+    token_biases_log2e: bool = eqx.field(static=True, default=False)
 
     @property
     def atom_mask(self) -> Bool[Array, " N"]:
@@ -375,6 +380,9 @@ class DiffusionModule(AbstractDiffusionModule[Features]):
             modulations=self.decoder.transformer.modulations(encoder.single),
             window_index=self.decoder.transformer.window_index(features.atoms.mask),
         )
+        token_biases, token_biases_masked, token_biases_log2e = (
+            self.transformer.prepare_token_biases(z, features.token_mask)
+        )
         no_trunk = jnp.zeros((inputs.s_inputs.shape[0], 0), inputs.s_inputs.dtype)
         return DiffusionContext(
             s_base=self.conditioning.single_base(no_trunk, inputs.s_inputs),
@@ -382,26 +390,56 @@ class DiffusionModule(AbstractDiffusionModule[Features]):
             atoms=features.atoms,
             encoder=encoder,
             decoder=decoder,
-            token_biases=self.transformer.pair_biases(z),
+            token_biases=token_biases,
+            token_biases_masked=token_biases_masked,
+            token_biases_log2e=token_biases_log2e,
         )
+
+    def step_conditioning(
+        self, context: DiffusionContext, t_hats: Float[Array, " S"]
+    ) -> tuple[Float[Array, "S T Cs"], Float[Array, "S T Ct"]]:
+        def one(t):
+            s = self.conditioning.single_step(context.s_base, t)
+            return s, self.linear_s(self.norm_s(s))
+
+        return jax.vmap(one)(t_hats)
 
     def __call__(
         self,
         context: DiffusionContext,
         x_noisy: Float[Array, "N 3"],
         t: Float[Array, ""],
+        step_cond: tuple[Float[Array, "T Cs"], Float[Array, "T Ct"]] | None = None,
     ) -> Float[Array, "N 3"]:
         atoms, sigma_data = context.atoms, self.sigma_data
-        s = self.conditioning.single_step(context.s_base, t)
+        if step_cond is None:
+            s = self.conditioning.single_step(context.s_base, t)
+            s_proj = self.linear_s(self.norm_s(s))
+        else:
+            s, s_proj = step_cond
         r = edm_in(x_noisy, t, sigma_data)
         num_tokens = context.token_mask.shape[0]
         a, q = self.encoder(context.encoder, atoms.atom_to_token, atoms.mask, num_tokens, r)
-        a = a + self.linear_s(self.norm_s(s))
-        a = self.transformer(a, s, context.token_biases, context.token_mask)
+        a = a + s_proj
+        a = self.transformer(
+            a,
+            s,
+            context.token_biases,
+            context.token_mask,
+            pre_masked=context.token_biases_masked,
+            bias_is_log2e=context.token_biases_log2e,
+        )
         r_update = self.decoder(
             self.norm_a(a), q, context.decoder, atoms.atom_to_token, atoms.mask
         )
         return edm_out(x_noisy, r_update, t, sigma_data)
+
+    def _autocast(self, cast, *, diffusion: bool = False):
+        if not diffusion:
+            return self
+        out = cast(self)
+        keep = lambda d: (d.encoder.linear_r, d.decoder.linear_out)
+        return eqx.tree_at(keep, out, keep(self), is_leaf=lambda x: x is None)
 
 
 class ClampedOuterProductMean(eqx.Module):
@@ -470,8 +508,14 @@ class ConfidenceModule(AbstractConfidenceModule[Features]):
         z = self.norm_z(state.z) + extras.relative_positions + extras.bonds
         z = z + self.singles_to_pair(self.norm_s_inputs(inputs.s_inputs))
         z = z + self.distances(pairwise_distances(coords[features.rep_atom]))
-        _, out = self.stack(None, z, mask, key=key)
-        z = z + out
+        stack_dtype = self.stack.layers.transition_z.linear_out.compute_dtype
+        if stack_dtype is not None:
+            z_in = z.astype(jnp.dtype(stack_dtype))
+            _, out = self.stack(None, z_in, mask, key=key)
+            z = (z_in + out).astype(jnp.float32)
+        else:
+            _, out = self.stack(None, z, mask, key=key)
+            z = z + out
         s = self.pooling(z, mask)
         atom_to_token = features.atoms.atom_to_token
         # Each atom's index within its token, capped at the heads' last position.
@@ -482,6 +526,11 @@ class ConfidenceModule(AbstractConfidenceModule[Features]):
             plddt=self.plddt(s, atom_to_token, position),
             resolved=None if self.resolved is None else self.resolved(s, atom_to_token, position),
         )
+
+    def _autocast(self, cast):
+        out = cast(self)
+        keep = lambda m: (m.pae, m.pde, m.plddt, m.resolved)
+        return eqx.tree_at(keep, out, keep(self), is_leaf=lambda x: x is None)
 
 
 def _flash_attend(
