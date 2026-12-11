@@ -162,6 +162,47 @@ def test_accelerate_jax_fusions_and_zero_weight_duplication(precision):
     )(a_in)
     assert_finite(grad_a)
 
+    # 4. ESMFold2 SlidingWindowTransformer -> OptimizedSlidingWindowTransformer (already-fused SwiGLU)
+    from jfold.accelerate import OptimizedSlidingWindowTransformer
+    from jfold.models.esmfold2 import (
+        Rope3D,
+        SlidingWindowAttention,
+        SlidingWindowLayer,
+        SlidingWindowTransformer,
+    )
+    from jfold.nn import SwiGLU
+
+    def make_sw_layer(key):
+        ks = jax.random.split(key, 9)
+        att = SlidingWindowAttention(
+            _lin(ks[0], 64, 64),
+            _lin(ks[1], 64, 64),
+            _lin(ks[2], 64, 64),
+            _lin(ks[3], 64, 64),
+            _lin(ks[4], 64, 64),
+            num_heads=2,
+            half_window=16,
+        )
+        ffn = SwiGLU(_lin(ks[5], 64, 128), _lin(ks[6], 64, 128), _lin(ks[7], 128, 64))
+        return SlidingWindowLayer(_lin(ks[8], 64, 6 * 64), att, ffn)
+
+    rope = Rope3D(head_dim=32, spatial_pairs=4, uid_pairs=4, spatial_base=100.0, uid_base=100.0)
+    swt = SlidingWindowTransformer(stack([make_sw_layer(k[23]), make_sw_layer(k[24])]), rope=rope)
+    swt_ref = swt if precision == "fp32" else jfold.autocast(swt, "bfloat16", flash=True, cast_weights=True)
+    swt_opt = jfold.accelerate(swt, precision=precision, kernels="jax")
+    assert isinstance(swt_opt, OptimizedSlidingWindowTransformer)
+    assert _nbytes(swt_opt) == _nbytes(swt_ref)
+    x_sw = jax.random.normal(k[25], (64, 64), jnp.float32) * 0.5
+    c_sw = jax.random.normal(k[26], (64, 64), jnp.float32) * 0.5
+    pos_sw = jax.random.normal(k[27], (64, 3), jnp.float32)
+    uid_sw = jnp.arange(64) // 4
+    m_sw = jnp.arange(64) < 60
+    r_sw = rope(pos_sw, uid_sw)
+    out_sw_ref = eqx.filter_jit(lambda x, c: swt_ref(x, swt_ref.modulations(c), r_sw, m_sw))(x_sw, c_sw)
+    out_sw_opt = eqx.filter_jit(lambda x, c: swt_opt(x, swt_opt.modulations(c), r_sw, m_sw))(x_sw, c_sw)
+    assert_finite(out_sw_opt)
+    assert rel_err(out_sw_opt, out_sw_ref) < (1e-4 if precision == "fp32" else 3e-2)
+
 
 @needs_mosaic_gpu
 def test_accelerate_mosaic_gpu_bf16_and_fp8_modules():

@@ -1346,8 +1346,16 @@ class OptimizedSlidingWindowTransformer(eqx.Module):
         layers = tuple(
             OptimizedSlidingWindowLayer(
                 modulation=at_i(t.layers.modulation, i),
-                attention=FusedSlidingWindowAttention.from_module(at_i(t.layers.attention, i)),
-                ffn=FusedSwiGLU.from_swiglu(at_i(t.layers.ffn, i)),
+                attention=(
+                    att
+                    if isinstance(att := at_i(t.layers.attention, i), FusedSlidingWindowAttention)
+                    else FusedSlidingWindowAttention.from_module(att)
+                ),
+                ffn=(
+                    ffn
+                    if isinstance(ffn := at_i(t.layers.ffn, i), FusedSwiGLU)
+                    else FusedSwiGLU.from_swiglu(ffn)
+                ),
             )
             for i in range(num_layers)
         )
