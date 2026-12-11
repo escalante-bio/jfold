@@ -7,7 +7,7 @@ import jax.numpy as jnp
 from jax import lax
 from jaxtyping import Array, Float
 
-from jfold.kernels.common import E4M3_MAX, HAS_TRITON, is_hopper, pl, pltriton
+from jfold.kernels.common import E4M3_MAX, HAS_TRITON, is_mosaic_gpu, pl, pltriton
 
 
 def quantize_fp8_channel(weight: Float[Array, "... O K"]) -> tuple[Array, Float[Array, "... O"]]:
@@ -131,7 +131,7 @@ def _make_triton_ln_fp8_op(eps: float):
 
 def can_use_triton_layer_norm(x: Array) -> bool:
     """Return True if the fused Pallas Triton LayerNorm->FP8 kernel handles `x`."""
-    if not (HAS_TRITON and is_hopper()):
+    if not (HAS_TRITON and is_mosaic_gpu()):
         return False
     if x.dtype != jnp.bfloat16 or x.ndim < 2:
         return False

@@ -55,6 +55,7 @@ from jfold.kernels import (
     gated_projection,
     gated_projection_fp8,
     is_hopper,
+    is_mosaic_gpu,
     layer_norm_fp8,
     local_window_attention,
     qkvg_seq_align,
@@ -408,7 +409,8 @@ class FusedTriangleAttention(eqx.Module):
     ) -> "FusedTriangleAttention":
         att = ta.attention
         qkvg = fuse_linears(att.linear_q, att.linear_k, att.linear_v, att.linear_g)
-        bias_lin = _scale_linear(ta.linear_bias, LOG2E) if use_hopper else ta.linear_bias
+        use_l2 = use_hopper and is_hopper()
+        bias_lin = _scale_linear(ta.linear_bias, LOG2E) if use_l2 else ta.linear_bias
         return cls(
             norm=ta.norm,
             linear_bias=bias_lin,
@@ -416,7 +418,7 @@ class FusedTriangleAttention(eqx.Module):
             linear_o=att.linear_o,
             num_heads=att.num_heads,
             use_hopper=use_hopper,
-            bias_is_log2e=use_hopper,
+            bias_is_log2e=use_l2,
         )
 
     def __call__(
@@ -451,35 +453,42 @@ class FusedTriangleAttention(eqx.Module):
 
 
 class FP8TriangleAttention(eqx.Module):
-    """Hopper FP8 `TriangleAttention` storing only `float8_e4m3fn` QKVG weights."""
+    """Hopper/Blackwell FP8 `TriangleAttention` storing only `float8_e4m3fn` QKVG weights."""
 
     norm: LayerNorm
-    linear_bias_log2e: Linear
+    linear_bias: Linear  # pre-scaled by LOG2E when `bias_is_log2e=True` (Hopper SM90 kernel)
     fp8_qkvg: FP8Weight
     linear_o: Linear
     num_heads: int = eqx.field(static=True)
+    bias_is_log2e: bool = eqx.field(static=True, default=True)
 
     @classmethod
     def from_module(cls, ta: TriangleAttention | FusedTriangleAttention) -> "FP8TriangleAttention":
+        use_l2 = is_hopper()
         if isinstance(ta, FusedTriangleAttention):
-            bias_l2 = (
-                ta.linear_bias if ta.bias_is_log2e else _scale_linear(ta.linear_bias, LOG2E)
-            )
+            if use_l2 and not ta.bias_is_log2e:
+                bias_lin = _scale_linear(ta.linear_bias, LOG2E)
+            elif not use_l2 and ta.bias_is_log2e:
+                bias_lin = _scale_linear(ta.linear_bias, 1.0 / LOG2E)
+            else:
+                bias_lin = ta.linear_bias
             return cls(
                 norm=ta.norm,
-                linear_bias_log2e=bias_l2,
+                linear_bias=bias_lin,
                 fp8_qkvg=FP8Weight.from_linear(ta.linear_qkvg),
                 linear_o=ta.linear_o,
                 num_heads=ta.num_heads,
+                bias_is_log2e=use_l2,
             )
         att = ta.attention
         qkvg = fuse_linears(att.linear_q, att.linear_k, att.linear_v, att.linear_g)
         return cls(
             norm=ta.norm,
-            linear_bias_log2e=_scale_linear(ta.linear_bias, LOG2E),
+            linear_bias=_scale_linear(ta.linear_bias, LOG2E) if use_l2 else ta.linear_bias,
             fp8_qkvg=FP8Weight.from_linear(qkvg),
             linear_o=att.linear_o,
             num_heads=att.num_heads,
+            bias_is_log2e=use_l2,
         )
 
     def __call__(
@@ -495,16 +504,23 @@ class FP8TriangleAttention(eqx.Module):
         qkvg_h = fp8_matmul(
             zq, zsc, self.fp8_qkvg.weight, self.fp8_qkvg.scale, self.fp8_qkvg.bias
         ).reshape(*z.shape[:2], 4, self.num_heads, -1)
-        bias_raw = self.linear_bias_log2e(
+        bias_raw = self.linear_bias(
             zq.astype(jnp.bfloat16) * zsc[..., None].astype(jnp.bfloat16)
         )
         bias = (
             jnp.transpose(bias_raw, (2, 1, 0)) if transpose else jnp.moveaxis(bias_raw, -1, 0)
         ).astype(jnp.bfloat16)
-        bias = jnp.where(pair_mask.any(1 if transpose else 0), bias, jnp.bfloat16(-1e9 * LOG2E))
+        min_bias = (
+            jnp.bfloat16(-1e9 * LOG2E) if self.bias_is_log2e else jnp.finfo(jnp.bfloat16).min / 2
+        )
+        bias = jnp.where(pair_mask.any(1 if transpose else 0), bias, min_bias)
         use_mgpu = can_use_tri_attn_qkvg(qkvg_h, bias, col_mode=transpose)
         o = triangle_attention_qkvg(
-            qkvg_h, bias, col_mode=transpose, bias_is_log2e=True, use_mosaic_gpu=use_mgpu
+            qkvg_h,
+            bias,
+            col_mode=transpose,
+            bias_is_log2e=self.bias_is_log2e,
+            use_mosaic_gpu=use_mgpu,
         )
         return self.linear_o(o.reshape(*o.shape[:-2], -1))
 
@@ -913,7 +929,7 @@ class OptimizedDiffusionTransformer(eqx.Module):
             and l0.keys_kind == "none"
             and l0.linear_qkvg is not None
             and l0.linear_qkvg.compute_dtype == "bfloat16"
-            and is_hopper()
+            and is_mosaic_gpu()
             and seq_len >= 64
             and l0.head_dim in (32, 48, 64, 128)
         )
@@ -1524,7 +1540,7 @@ def for_inference[M: eqx.Module](
     model: M,
     *,
     precision: Literal["fp32", "bf16", "fp8"] = "bf16",
-    kernels: Literal["auto", "jax", "hopper"] = "auto",
+    kernels: Literal["auto", "jax", "mosaic_gpu", "hopper", "blackwell"] = "auto",
 ) -> M:
     """Return an inference-optimized copy of `model` with zero duplicate weights.
 
@@ -1537,18 +1553,23 @@ def for_inference[M: eqx.Module](
             - `"fp8"`: Same as `"bf16"`, plus `float8_e4m3fn` trunk `TriangleMultiplication`,
               `TriangleAttention` QKVG, and pair/MSA `Transition` up-projections.
         kernels: Kernel backend:
-            - `"auto"`: Use Hopper (SM90) Mosaic GPU kernels when running on Hopper, else pure JAX.
+            - `"auto"`: Use Mosaic GPU kernels on Hopper (SM90) / Blackwell (SM100), else pure JAX.
             - `"jax"`: Pure JAX + cuDNN flash attention only (portable across all GPUs/TPUs/CPUs).
-            - `"hopper"`: Bind Hopper (SM90) Mosaic GPU kernels (auto-falls back on non-Hopper).
+            - `"mosaic_gpu"` (or `"hopper"` / `"blackwell"`): Bind Mosaic GPU kernels (auto-falls
+              back cleanly when unsupported).
     """
     if precision not in ("fp32", "bf16", "fp8"):
         raise ValueError(f"precision must be 'fp32', 'bf16', or 'fp8', got {precision!r}")
-    if kernels not in ("auto", "jax", "hopper"):
-        raise ValueError(f"kernels must be 'auto', 'jax', or 'hopper', got {kernels!r}")
+    if kernels not in ("auto", "jax", "mosaic_gpu", "hopper", "blackwell"):
+        raise ValueError(
+            f"kernels must be 'auto', 'jax', 'mosaic_gpu', 'hopper', or 'blackwell', got {kernels!r}"
+        )
     if precision == "fp8" and kernels == "jax":
-        raise ValueError("precision='fp8' requires Hopper kernels (kernels='auto' or 'hopper')")
+        raise ValueError(
+            "precision='fp8' requires Mosaic GPU kernels (kernels='auto' or 'mosaic_gpu')"
+        )
 
-    use_hopper = is_hopper() if kernels == "auto" else (kernels == "hopper")
+    use_mgpu = is_mosaic_gpu() if kernels == "auto" else (kernels != "jax")
     if precision == "fp32":
         return fuse_projections(model, use_hopper=False)
 
@@ -1561,7 +1582,7 @@ def for_inference[M: eqx.Module](
         confidence=True,
     )
     use_fp8 = precision == "fp8"
-    if use_hopper or use_fp8:
+    if use_mgpu or use_fp8:
         if isinstance(model, StructureModel):
             model = dataclasses.replace(
                 model,
@@ -1576,4 +1597,4 @@ def for_inference[M: eqx.Module](
             )
         else:
             model = bind_hopper_kernels(model, fp8=use_fp8)
-    return fuse_projections(model, use_hopper=use_hopper)
+    return fuse_projections(model, use_hopper=use_mgpu)

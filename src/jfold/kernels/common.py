@@ -29,15 +29,29 @@ E4M3_MAX = 448.0
 
 
 @functools.lru_cache(maxsize=1)
-def is_hopper() -> bool:
-    """Return True if the default device is an NVIDIA Hopper (SM90) GPU with Mosaic GPU."""
+def _compute_capability() -> str | None:
     if not HAS_MOSAIC_GPU or jax.default_backend() != "gpu":
-        return False
+        return None
     try:
         device = backend.get_default_device()
-        return getattr(device, "compute_capability", None) == "9.0"
+        return getattr(device, "compute_capability", None)
     except RuntimeError:
-        return False
+        return None
+
+
+def is_hopper() -> bool:
+    """Return True if the default device is an NVIDIA Hopper (SM90) GPU with Mosaic GPU."""
+    return _compute_capability() == "9.0"
+
+
+def is_blackwell() -> bool:
+    """Return True if the default device is an NVIDIA Blackwell datacenter (SM100/SM103) GPU."""
+    return _compute_capability() in ("10.0", "10.3")
+
+
+def is_mosaic_gpu() -> bool:
+    """Return True if the default device supports our Mosaic GPU kernels (Hopper or Blackwell)."""
+    return is_hopper() or is_blackwell()
 
 
 def num_sms() -> int:

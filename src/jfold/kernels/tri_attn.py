@@ -1,4 +1,4 @@
-"""Hopper (SM90) Mosaic GPU fused-QKVG TriangleAttention (pinned + streaming bias)."""
+"""Hopper (SM90) Pallas Mosaic GPU fused-QKVG TriangleAttention (cuDNN fallback on SM100+)."""
 
 import functools
 
@@ -609,7 +609,11 @@ _TRI_ATTN_QKVG_OPS = {
 
 
 def can_use_tri_attn_qkvg(qkvg: Array, bias: Array, *, col_mode: bool = False) -> bool:
-    """Return True if fused-QKVG Hopper Mosaic GPU TriangleAttention handles these shapes."""
+    """Return True if fused-QKVG Hopper Mosaic GPU TriangleAttention handles these shapes.
+
+    On Blackwell (SM100), cuDNN 9.x FlashAttention-4 is faster than a custom Mosaic GPU kernel
+    for TriangleAttention, so Blackwell routes directly to `_ref_tri_attn_qkvg` (cuDNN).
+    """
     if not is_hopper() or qkvg.ndim != 5 or qkvg.shape[2] != 4:
         return False
     if qkvg.dtype != jnp.bfloat16 or bias.dtype != jnp.bfloat16:

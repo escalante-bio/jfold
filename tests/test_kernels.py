@@ -1,9 +1,19 @@
-"""Tests for Hopper (SM90) Pallas Mosaic GPU & Triton kernels in `jfold.kernels`."""
+"""Tests for Hopper (SM90) and Blackwell (SM100) Pallas Mosaic GPU & Triton kernels in `jfold.kernels`."""
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 import pytest
-from reference import assert_finite, rel_err
+
+
+def assert_finite(tree):
+    for x in jax.tree.leaves(tree):
+        assert np.all(np.isfinite(np.asarray(x)))
+
+
+def rel_err(a, b) -> float:
+    a, b = np.asarray(a, np.float64), np.asarray(b, np.float64)
+    return float(np.linalg.norm(a - b) / max(np.linalg.norm(b), 1e-12))
 
 from jfold.kernels import (
     LOG2E,
@@ -18,18 +28,24 @@ from jfold.kernels import (
     gated_projection,
     gated_projection_fp8,
     is_hopper,
+    is_mosaic_gpu,
     layer_norm_fp8,
     local_window_attention,
     quantize_fp8_channel,
     triangle_attention_qkvg,
 )
 
+needs_mosaic_gpu = pytest.mark.skipif(
+    not is_mosaic_gpu(),
+    reason="Pallas Mosaic GPU kernels require a Hopper (SM90) or Blackwell (SM100) GPU",
+)
 needs_hopper = pytest.mark.skipif(
-    not is_hopper(), reason="Pallas Mosaic GPU wgmma kernels require a Hopper (SM90) GPU"
+    not is_hopper(),
+    reason="Fused-QKVG TriangleAttention Mosaic GPU kernel is Hopper-only (SM100 uses cuDNN)",
 )
 
 
-@needs_hopper
+@needs_mosaic_gpu
 @pytest.mark.parametrize("mode", ["silu", "sigmoid"])
 @pytest.mark.parametrize("dual_in", [False, True], ids=["shared-x", "dual-x"])
 @pytest.mark.parametrize("rows", [4096, 4113], ids=["aligned", "unaligned"])
@@ -84,7 +100,7 @@ def test_gated_projection_matches_reference(mode, dual_in, rows, with_bias_and_m
     assert rel_err(g_got, g_ref) < 1e-2
 
 
-@needs_hopper
+@needs_mosaic_gpu
 def test_gated_projection_vmap():
     """Check vmap over both shared weights (flattened into one kernel) and per-example weights."""
     k = jax.random.split(jax.random.key(1), 4)
@@ -138,7 +154,7 @@ def test_gated_projection_fallback_conditions():
     assert not can_use_gated(x_odd, w_odd, w_odd)
 
 
-@needs_hopper
+@needs_mosaic_gpu
 @pytest.mark.parametrize("rows", [4096, 4113], ids=["aligned", "unaligned"])
 def test_gated_projection_channel_major_and_residual(rows):
     """Check `channel_major=True` and fused `residual` epilogue match pure JAX + vmap."""
@@ -277,7 +293,7 @@ def test_triangle_attention_qkvg_vmap_and_grad(col_mode):
     assert_finite(g)
 
 
-@needs_hopper
+@needs_mosaic_gpu
 @pytest.mark.parametrize(
     ("seq_len", "heads", "head_dim"),
     [
@@ -349,7 +365,7 @@ def test_local_window_attention_matches_reference(num_atoms, head_dim):
     assert_finite(grad_q)
 
 
-@needs_hopper
+@needs_mosaic_gpu
 def test_fp8_kernels_match_reference():
     """Check Hopper FP8 `layer_norm_fp8`, `gated_projection_fp8` (standard, channel_major,
     dual_in + residual), and `fp8_matmul`."""

@@ -3,8 +3,18 @@
 import equinox as eqx
 import jax
 import jax.numpy as jnp
+import numpy as np
 import pytest
-from reference import assert_finite, rel_err
+
+
+def assert_finite(tree):
+    for x in jax.tree.leaves(tree):
+        assert np.all(np.isfinite(np.asarray(x)))
+
+
+def rel_err(a, b) -> float:
+    a, b = np.asarray(a, np.float64), np.asarray(b, np.float64)
+    return float(np.linalg.norm(a - b) / max(np.linalg.norm(b), 1e-12))
 
 import jfold
 from jfold.blocks.diffusion import (
@@ -35,11 +45,12 @@ from jfold.inference import (
     HopperTriangleMultiplication,
     OptimizedDiffusionTransformer,
 )
-from jfold.kernels import is_hopper
+from jfold.kernels import is_mosaic_gpu
 from jfold.nn import Attention, LayerNorm, Linear, PairBias, Transition, stack
 
 needs_hopper = pytest.mark.skipif(
-    not is_hopper(), reason="Hopper Mosaic GPU inference tests require a Hopper (SM90) GPU"
+    not is_mosaic_gpu(),
+    reason="Mosaic GPU inference tests require a Hopper (SM90) or Blackwell (SM100) GPU",
 )
 
 
@@ -162,8 +173,8 @@ def test_for_inference_hopper_bf16_and_fp8_modules():
     # 1. Transition
     tr = Transition(_ln(cz), _lin(k[2], cz, 4 * cz), _lin(k[3], cz, 4 * cz), _lin(k[4], 4 * cz, cz))
     tr_ref = jfold.autocast(tr, "bfloat16", cast_weights=True)
-    tr_bf = jfold.for_inference(tr, precision="bf16", kernels="hopper")
-    tr_f8 = jfold.for_inference(tr, precision="fp8", kernels="hopper")
+    tr_bf = jfold.for_inference(tr, precision="bf16", kernels="mosaic_gpu")
+    tr_f8 = jfold.for_inference(tr, precision="fp8", kernels="mosaic_gpu")
     assert isinstance(tr_bf, HopperTransition) and isinstance(tr_f8, FP8Transition)
     assert _nbytes(tr_bf) == _nbytes(tr_ref)
     assert _nbytes(tr_f8) < _nbytes(tr_bf)
@@ -177,8 +188,8 @@ def test_for_inference_hopper_bf16_and_fp8_modules():
             _ln(cz), _lin(k[7], cz, cz), _lin(k[8], cz, cz), outgoing=outgoing,
         )
         tm_ref = jfold.autocast(tm, "bfloat16", cast_weights=True)
-        tm_bf = jfold.for_inference(tm, precision="bf16", kernels="hopper")
-        tm_f8 = jfold.for_inference(tm, precision="fp8", kernels="hopper")
+        tm_bf = jfold.for_inference(tm, precision="bf16", kernels="mosaic_gpu")
+        tm_f8 = jfold.for_inference(tm, precision="fp8", kernels="mosaic_gpu")
         assert isinstance(tm_bf, HopperTriangleMultiplication)
         assert isinstance(tm_f8, FP8TriangleMultiplication)
         assert _nbytes(tm_bf) == _nbytes(tm_ref)
@@ -196,8 +207,8 @@ def test_for_inference_hopper_bf16_and_fp8_modules():
     )
     ta = TriangleAttention(_ln(cz), _lin(k[14], cz, heads), att)
     ta_ref = jfold.autocast(ta, "bfloat16", flash=True, cast_weights=True)
-    ta_bf = jfold.for_inference(ta, precision="bf16", kernels="hopper")
-    ta_f8 = jfold.for_inference(ta, precision="fp8", kernels="hopper")
+    ta_bf = jfold.for_inference(ta, precision="bf16", kernels="mosaic_gpu")
+    ta_f8 = jfold.for_inference(ta, precision="fp8", kernels="mosaic_gpu")
     assert isinstance(ta_bf, FusedTriangleAttention) and isinstance(ta_f8, FP8TriangleAttention)
     assert _nbytes(ta_bf) == _nbytes(ta_ref)
     assert _nbytes(ta_f8) < _nbytes(ta_bf) * 0.7
@@ -220,8 +231,8 @@ def test_for_inference_hopper_bf16_and_fp8_modules():
     layer = PairformerLayer(tm, tm, ta, ta, tr, single_upd)
     pf = PairformerStack(stack([layer, layer]))
     pf_ref = jfold.autocast(pf, "bfloat16", flash=True, cast_weights=True)
-    pf_bf = jfold.for_inference(pf, precision="bf16", kernels="hopper")
-    pf_f8 = jfold.for_inference(pf, precision="fp8", kernels="hopper")
+    pf_bf = jfold.for_inference(pf, precision="bf16", kernels="mosaic_gpu")
+    pf_f8 = jfold.for_inference(pf, precision="fp8", kernels="mosaic_gpu")
     assert pf_bf.unroll == 2 and pf_f8.unroll == 2
     assert isinstance(pf_f8.layers.tri_mul_out, FP8TriangleMultiplication)
     assert isinstance(pf_f8.layers.tri_att_start, FP8TriangleAttention)

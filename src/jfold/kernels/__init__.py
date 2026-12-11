@@ -1,6 +1,6 @@
-"""Hopper (SM90) Pallas Mosaic GPU & Triton fused kernels with pure-JAX fallbacks."""
+"""Hopper (SM90) and Blackwell (SM100) Pallas Mosaic GPU & Triton fused kernels with pure-JAX fallbacks."""
 
-from jfold.kernels.common import LOG2E, is_hopper
+from jfold.kernels.common import LOG2E, is_blackwell, is_hopper, is_mosaic_gpu
 from jfold.kernels.diffusion_attn import (
     can_use_local_window_attn,
     can_use_qkvg_attn,
@@ -34,7 +34,9 @@ __all__ = [
     "fused_qkvg_attention",
     "gated_projection",
     "gated_projection_fp8",
+    "is_blackwell",
     "is_hopper",
+    "is_mosaic_gpu",
     "layer_norm_fp8",
     "local_window_attention",
     "qkvg_seq_align",

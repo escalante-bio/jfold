@@ -1,4 +1,4 @@
-"""Hopper (SM90) Mosaic GPU diffusion attention kernels (fused QKVG + local 32x128 windows)."""
+"""Hopper (SM90) and Blackwell (SM100) Mosaic GPU diffusion attention kernels."""
 
 import functools
 
@@ -7,11 +7,13 @@ import jax.numpy as jnp
 from jax import lax
 from jaxtyping import Array, Float
 
-from jfold.kernels.common import LOG2E, is_hopper, pl, plgpu
+from jfold.kernels.common import LOG2E, is_blackwell, is_hopper, is_mosaic_gpu, pl, plgpu
 
 
 def qkvg_seq_align(seq_len: int, head_dim: int) -> int:
     """Return the padded sequence length used by `fused_qkvg_attention`."""
+    if is_blackwell():
+        return max(128, -(-seq_len // 128) * 128)
     align = 256 if (seq_len >= 256 and head_dim <= 64) else 128
     return max(128, -(-seq_len // align) * align)
 
@@ -226,9 +228,244 @@ def _launch_qkvg_attn(
     return out[:, :seq_len] if seq_pad else out
 
 
+def _launch_blackwell_qkvg_attn(
+    qkvg: Float[Array, "B M 4 H D"],
+    bias: Float[Array, "H M M"],
+    *,
+    bias_is_log2e: bool = False,
+) -> Float[Array, "B M H D"]:
+    """Blackwell (SM100) `tcgen05_mma` + `TMEM` fused-QKVG diffusion token attention."""
+    batch, seq_len, _, num_heads, head_dim = qkvg.shape
+    dtype = qkvg.dtype
+    block_q = 128
+    block_kv = 64
+    stages = 2
+    t_pad = qkvg_seq_align(seq_len, head_dim)
+    num_q_tiles = t_pad // block_q
+    kv_steps = t_pad // block_kv
+    scale_log2e = (head_dim**-0.5) * LOG2E
+
+    bias_l2 = (
+        bias
+        if bias_is_log2e
+        else (jnp.maximum(bias.astype(jnp.float32), -1e9) * LOG2E).astype(jnp.bfloat16)
+    )
+    seq_pad = t_pad - seq_len
+    if seq_pad:
+        qkvg = jnp.pad(qkvg, [(0, 0), (0, seq_pad), (0, 0), (0, 0), (0, 0)])
+        bias_l2 = jnp.pad(bias_l2, [(0, 0), (0, seq_pad), (0, 0)])
+        bias_l2 = jnp.pad(
+            bias_l2, [(0, 0), (0, 0), (0, seq_pad)], constant_values=jnp.bfloat16(-1e9)
+        )
+
+    elem_bytes = jnp.dtype(dtype).itemsize
+    d_swizzle = plgpu.find_swizzle(min(64, head_dim) * elem_bytes * 8)
+    d_transforms = (
+        plgpu.TilingTransform((8, d_swizzle // elem_bytes)),
+        plgpu.SwizzleTransform(d_swizzle),
+    )
+    b_swizzle = plgpu.find_swizzle(block_kv * elem_bytes * 8)
+    b_transforms = (
+        plgpu.TilingTransform((8, b_swizzle // elem_bytes)),
+        plgpu.SwizzleTransform(b_swizzle),
+    )
+
+    COMPUTE_WG = 0
+    MEM_MMA_WG = 1
+    TMA_WARP = 0
+    MMA_WARP = 1
+
+    def kernel(
+        qkvg_ref,
+        bias_ref,
+        out_ref,
+        qo_smem,
+        k_smem,
+        v_smem,
+        p_smem,
+        b_smem,
+        qk_tmem,
+        pv_tmem,
+        q_bar,
+        g_bar,
+        k_bar,
+        v_bar,
+        b_bar,
+        k_cons,
+        v_cons,
+        b_cons,
+        p_ready,
+        qk_done,
+        pv_done,
+        qk_cons,
+        pv_cons,
+    ):
+        b_idx = lax.axis_index("b")
+        q_tile = lax.axis_index("q_tile")
+        head = lax.axis_index("head")
+        wg_idx = lax.axis_index("wg")
+        q_s = pl.ds(q_tile * block_q, block_q)
+
+        @pl.when(wg_idx == COMPUTE_WG)
+        def _compute_wg():
+            m_i = plgpu.layout_cast(
+                jnp.full((block_q,), -jnp.inf, jnp.float32), plgpu.Layout.TCGEN05.reduce((1,))
+            )
+            l_i = plgpu.layout_cast(
+                jnp.full((block_q,), 0.0, jnp.float32), plgpu.Layout.TCGEN05.reduce((1,))
+            )
+            acc = plgpu.layout_cast(
+                jnp.full((block_q, head_dim), 0.0, jnp.float32), plgpu.Layout.TCGEN05
+            )
+
+            def kv_loop(kv_step, carry):
+                acc, m_i, l_i = carry
+                slot = lax.rem(kv_step, jnp.array(stages, kv_step.dtype))
+
+                plgpu.barrier_wait(qk_done.at[0])
+                qk = plgpu.async_load_tmem(qk_tmem, layout=plgpu.Layout.TCGEN05)
+                plgpu.wait_load_tmem()
+                plgpu.barrier_arrive(qk_cons.at[0])
+
+                plgpu.barrier_wait(b_bar.at[slot])
+                b_val = b_smem[slot].astype(jnp.float32)
+                plgpu.barrier_arrive(b_cons.at[slot])
+
+                qk = qk * scale_log2e + b_val
+                m_ij = jnp.maximum(m_i, qk.max(axis=1))
+                alpha = jnp.exp2(m_i - m_ij)
+                p = jnp.exp2(qk - lax.broadcast_in_dim(m_ij, qk.shape, (0,)))
+                m_i = m_ij
+                l_i = l_i * alpha + p.sum(axis=1)
+
+                p_smem[...] = p.astype(dtype)
+                plgpu.commit_smem()
+                plgpu.barrier_arrive(p_ready.at[0])
+
+                acc = acc * lax.broadcast_in_dim(alpha, (block_q, head_dim), (0,))
+
+                plgpu.barrier_wait(pv_done.at[0])
+                pv = plgpu.async_load_tmem(pv_tmem, layout=plgpu.Layout.TCGEN05)
+                plgpu.wait_load_tmem()
+                plgpu.barrier_arrive(pv_cons.at[0])
+                acc = acc + pv
+                return acc, m_i, l_i
+
+            acc, m_i, l_i = lax.fori_loop(0, kv_steps, kv_loop, (acc, m_i, l_i))
+            plgpu.copy_gmem_to_smem(qkvg_ref.at[b_idx, q_s, 3, head], qo_smem, g_bar.at[0])
+            acc = acc / lax.broadcast_in_dim(l_i, (block_q, head_dim), (0,))
+            plgpu.barrier_wait(g_bar.at[0])
+            acc = acc * jax.nn.sigmoid(qo_smem[...].astype(jnp.float32))
+            qo_smem[...] = acc.astype(dtype)
+            plgpu.commit_smem()
+            plgpu.copy_smem_to_gmem(qo_smem, out_ref.at[b_idx, q_s, head])
+            plgpu.wait_smem_to_gmem(0)
+
+        @pl.when(wg_idx == MEM_MMA_WG)
+        def _mem_mma_wg():
+            @plgpu.warp_map
+            def _per_warp(warp_id):
+                @pl.when(warp_id == TMA_WARP)
+                def _tma():
+                    plgpu.copy_gmem_to_smem(
+                        qkvg_ref.at[b_idx, q_s, 0, head], qo_smem, q_bar.at[0]
+                    )
+
+                    def _kv_tma(kv_step, _):
+                        slot = lax.rem(kv_step, jnp.array(stages, kv_step.dtype))
+                        kv_s = pl.ds(kv_step * block_kv, block_kv)
+
+                        @pl.when(kv_step >= stages)
+                        def _wait_cons():
+                            plgpu.barrier_wait(k_cons.at[slot])
+                            plgpu.barrier_wait(v_cons.at[slot])
+                            plgpu.barrier_wait(b_cons.at[slot])
+
+                        plgpu.copy_gmem_to_smem(
+                            qkvg_ref.at[b_idx, kv_s, 1, head], k_smem.at[slot], k_bar.at[slot]
+                        )
+                        plgpu.copy_gmem_to_smem(
+                            bias_ref.at[head, q_s, kv_s], b_smem.at[slot], b_bar.at[slot]
+                        )
+                        plgpu.copy_gmem_to_smem(
+                            qkvg_ref.at[b_idx, kv_s, 2, head], v_smem.at[slot], v_bar.at[slot]
+                        )
+
+                    lax.fori_loop(0, kv_steps, _kv_tma, None)
+
+                @pl.when(warp_id == MMA_WARP)
+                def _mma():
+                    plgpu.barrier_wait(q_bar.at[0])
+
+                    def _kv_mma(kv_step, _):
+                        slot = lax.rem(kv_step, jnp.array(stages, kv_step.dtype))
+
+                        @pl.when(kv_step > 0)
+                        def _wait_qk():
+                            plgpu.barrier_wait(qk_cons.at[0])
+
+                        plgpu.barrier_wait(k_bar.at[slot])
+                        plgpu.tcgen05_mma(
+                            qk_tmem, qo_smem, k_smem.at[slot].T, k_cons.at[slot], accumulate=False
+                        )
+                        plgpu.tcgen05_commit_arrive(qk_done.at[0])
+
+                        @pl.when(kv_step > 0)
+                        def _wait_pv():
+                            plgpu.barrier_wait(pv_cons.at[0])
+
+                        plgpu.barrier_wait(p_ready.at[0])
+                        plgpu.barrier_wait(v_bar.at[slot])
+                        plgpu.tcgen05_mma(
+                            pv_tmem, p_smem, v_smem.at[slot], v_cons.at[slot], accumulate=False
+                        )
+                        plgpu.tcgen05_commit_arrive(pv_done.at[0])
+
+                    lax.fori_loop(0, kv_steps, _kv_mma, None)
+
+    scratch_types = {
+        "qo_smem": plgpu.SMEM((block_q, head_dim), dtype, transforms=d_transforms),
+        "k_smem": plgpu.SMEM((stages, block_kv, head_dim), dtype, transforms=d_transforms),
+        "v_smem": plgpu.SMEM((stages, block_kv, head_dim), dtype, transforms=d_transforms),
+        "p_smem": plgpu.SMEM((block_q, block_kv), dtype, transforms=b_transforms),
+        "b_smem": plgpu.SMEM((stages, block_q, block_kv), dtype, transforms=b_transforms),
+        "qk_tmem": plgpu.TMEM((block_q, block_kv), jnp.float32),
+        "pv_tmem": plgpu.TMEM((block_q, head_dim), jnp.float32),
+        "q_bar": plgpu.Barrier(num_barriers=1),
+        "g_bar": plgpu.Barrier(num_barriers=1),
+        "k_bar": plgpu.Barrier(num_barriers=stages),
+        "v_bar": plgpu.Barrier(num_barriers=stages),
+        "b_bar": plgpu.Barrier(num_barriers=stages),
+        "k_cons": plgpu.Barrier(num_barriers=stages, orders_tensor_core=True),
+        "v_cons": plgpu.Barrier(num_barriers=stages, orders_tensor_core=True),
+        "b_cons": plgpu.Barrier(num_barriers=stages),
+        "p_ready": plgpu.Barrier(num_barriers=1),
+        "qk_done": plgpu.Barrier(num_barriers=1, orders_tensor_core=True),
+        "pv_done": plgpu.Barrier(num_barriers=1, orders_tensor_core=True),
+        "qk_cons": plgpu.Barrier(num_barriers=1, orders_tensor_core=True),
+        "pv_cons": plgpu.Barrier(num_barriers=1, orders_tensor_core=True),
+    }
+
+    out = plgpu.kernel(
+        kernel,
+        out_type=jax.ShapeDtypeStruct((batch, t_pad, num_heads, head_dim), dtype),
+        grid=(batch, num_q_tiles, num_heads),
+        grid_names=("b", "q_tile", "head"),
+        num_threads=2,
+        thread_name="wg",
+        compiler_params=plgpu.CompilerParams(
+            lowering_semantics=plgpu.LoweringSemantics.Warpgroup, approx_math=True
+        ),
+        scratch_types=scratch_types,
+    )(qkvg, bias_l2)
+    return out[:, :seq_len] if seq_pad else out
+
+
 def _make_qkvg_attn_op(bias_is_log2e: bool):
     @jax.custom_batching.custom_vmap
     def primal(qkvg, bias):
+        if is_blackwell():
+            return _launch_blackwell_qkvg_attn(qkvg, bias, bias_is_log2e=bias_is_log2e)
         return _launch_qkvg_attn(qkvg, bias, bias_is_log2e=bias_is_log2e)
 
     @primal.def_vmap
@@ -264,8 +501,8 @@ _QKVG_ATTN_OPS = {False: _make_qkvg_attn_op(False), True: _make_qkvg_attn_op(Tru
 
 
 def can_use_qkvg_attn(qkvg: Array, bias: Array) -> bool:
-    """Return True if Hopper Mosaic GPU `fused_qkvg_attention` supports these shapes."""
-    if not is_hopper() or qkvg.ndim not in (4, 5) or qkvg.shape[-3] != 4:
+    """Return True if Mosaic GPU `fused_qkvg_attention` supports these shapes."""
+    if not is_mosaic_gpu() or qkvg.ndim not in (4, 5) or qkvg.shape[-3] != 4:
         return False
     if qkvg.dtype != jnp.bfloat16 or bias.dtype != jnp.bfloat16:
         return False
@@ -504,7 +741,11 @@ def can_use_local_window_attn(
     queries: int = 32,
     keys: int = 128,
 ) -> bool:
-    """Return True if Hopper Mosaic GPU `local_window_attention` supports these shapes."""
+    """Return True if Hopper Mosaic GPU `local_window_attention` supports these shapes.
+
+    On Blackwell (SM100), `tcgen05_mma` enforces M >= 128 (4x padding waste on 32-row windows),
+    so Blackwell routes 32x128 local window attention to pure JAX/XLA which is faster.
+    """
     if not is_hopper() or queries != 32 or keys != 128:
         return False
     if q.ndim not in (3, 4) or not (q.shape == k.shape == v.shape == g.shape):
