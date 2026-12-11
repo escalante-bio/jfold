@@ -29,7 +29,9 @@ def arrays(f: dict) -> dict[str, jax.Array]:
     for k, v in f.items():
         if not isinstance(v, jax.Array) and hasattr(v, "shape"):
             v = np.asarray(v)
-        if hasattr(v, "dtype") and np.dtype(v.dtype).kind in "biuf":
+        if hasattr(v, "dtype") and (
+            np.dtype(v.dtype).kind in "biuf" or jnp.issubdtype(v.dtype, jnp.floating)
+        ):
             out[k] = as_array(v)
     return out
 

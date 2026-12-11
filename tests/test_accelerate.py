@@ -76,6 +76,11 @@ def _ln(dim, affine=True):
 
 
 def test_accelerate_validation():
+    from jfold.models.common import arrays
+
+    assert "x" in arrays({"x": jnp.zeros((2,), jnp.bfloat16), "s": np.array(["a"])})
+    assert "s" not in arrays({"x": jnp.zeros((2,), jnp.bfloat16), "s": np.array(["a"])})
+
     tr = Transition(_ln(16), _lin(jax.random.key(0), 16, 32), _lin(jax.random.key(1), 16, 32), _lin(jax.random.key(2), 32, 16))
     with pytest.raises(ValueError, match="precision"):
         jfold.accelerate(tr, precision="int4")  # type: ignore[arg-type]
