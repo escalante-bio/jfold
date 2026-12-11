@@ -193,8 +193,8 @@ def autocast[M: eqx.Module](
     With `flash`, triangle attention, `Attention` (including the diffusion transformer) and
     ESMC attention run with cuDNN's flash attention in bfloat16 (and `LocalAttention` runs in
     bfloat16). With `cast_weights`, linear weights in those parts are also stored in `dtype`
-    to halve their device memory. For fused inference-only modules and Hopper (SM90) BF16/FP8
-    kernels, use `jfold.for_inference`."""
+    to halve their device memory. For fused modules and Hopper (SM90) / Blackwell (SM100)
+    BF16/FP8 Mosaic GPU kernels, use `jfold.accelerate`."""
     cast = lambda p: _with_flash(with_compute_dtype(p, dtype, cast_weights=cast_weights), flash)
     if not isinstance(model, StructureModel):
         return cast(model)

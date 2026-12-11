@@ -1,16 +1,18 @@
-"""Functional inference-time model optimizations and `jfold.for_inference`.
+"""Functional model acceleration transforms and `jfold.accelerate`.
 
-Transforms a trained `jfold` model (or submodule) via pure pytree rewrites into lean,
-inference-only replacement modules with zero duplicate weights:
+Transforms a loaded `jfold` model (or submodule) via pure pytree rewrites into lean,
+fused replacement modules with zero duplicate weights:
 - Fused parallel projections (`FusedTransition`, `FusedSwiGLU`, `FusedTriangleAttention`,
   `FusedPairWeightedAveraging`, `FusedOuterProductMean`, `FusedSlidingWindowAttention`)
 - Folded AdaLN modulations and unstacked diffusion layers (`OptimizedDiffusionTransformer`,
   `OptimizedSlidingWindowTransformer`)
-- Optional Hopper (SM90) Mosaic GPU BF16/FP8 kernels (`HopperTransition`, `FP8Transition`,
-  `HopperTriangleMultiplication`, `FP8TriangleMultiplication`, `FP8TriangleAttention`)
+- Optional Hopper (SM90) / Blackwell (SM100) Mosaic GPU BF16/FP8 kernels (`HopperTransition`,
+  `FP8Transition`, `HopperTriangleMultiplication`, `FP8TriangleMultiplication`,
+  `FP8TriangleAttention`)
 
-Core model modules stay pure and training-safe; checkpoints remain 100% compatible because
-all transformations happen after loading.
+`precision="fp32"` and `precision="bf16"` remain differentiable (for gradient-based design);
+`precision="fp8"` is forward-only. Core model modules stay pure and checkpoint-compatible
+because all transformations happen after loading.
 """
 
 import dataclasses
@@ -1536,22 +1538,26 @@ def bind_hopper_kernels[M: eqx.Module](model: M, *, fp8: bool = False) -> M:
     return walk(model)
 
 
-def for_inference[M: eqx.Module](
+def accelerate[M: eqx.Module](
     model: M,
     *,
     precision: Literal["fp32", "bf16", "fp8"] = "bf16",
     kernels: Literal["auto", "jax", "mosaic_gpu", "hopper", "blackwell"] = "auto",
 ) -> M:
-    """Return an inference-optimized copy of `model` with zero duplicate weights.
+    """Return an accelerated copy of `model` with fused modules and zero duplicate weights.
+
+    `precision="fp32"` and `precision="bf16"` remain differentiable with `jax.grad` (e.g. for
+    gradient-based design); `precision="fp8"` is forward-only.
 
     Args:
         model: A `StructureModel` or any `jfold` submodule.
         precision: Compute and weight precision:
-            - `"fp32"`: Keep float32 weights/compute; still fuse parallel GEMMs & unstack diffusion.
+            - `"fp32"`: Keep float32 weights/compute; fuse parallel GEMMs & unstack diffusion.
             - `"bf16"`: Autocast trunk, diffusion, and confidence to bfloat16 + flash attention
               (keeping 3D coordinate boundaries and confidence readouts in float32).
-            - `"fp8"`: Same as `"bf16"`, plus `float8_e4m3fn` trunk `TriangleMultiplication`,
-              `TriangleAttention` QKVG, and pair/MSA `Transition` up-projections.
+            - `"fp8"`: Same as `"bf16"`, plus forward-only `float8_e4m3fn` trunk
+              `TriangleMultiplication`, `TriangleAttention` QKVG, and pair/MSA `Transition`
+              up-projections.
         kernels: Kernel backend:
             - `"auto"`: Use Mosaic GPU kernels on Hopper (SM90) / Blackwell (SM100), else pure JAX.
             - `"jax"`: Pure JAX + cuDNN flash attention only (portable across all GPUs/TPUs/CPUs).
