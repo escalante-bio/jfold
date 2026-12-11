@@ -109,40 +109,8 @@ class LocalAttention(eqx.Module):
         key_mask: Bool[Array, " N"],
         *,
         window_index: tuple[Int[Array, "NW keys"], Bool[Array, "NW keys"]] | None = None,
-        mosaic_gpu: bool = False,
-        pre_masked: bool = False,
-        bias_is_log2e: bool = False,
     ) -> Float[Array, "N d"]:
         att = self.attention
-        if (
-            mosaic_gpu
-            and att.flash
-            and isinstance(self.windows, CenteredWindows)
-            and self.windows.queries == 32
-            and self.windows.keys == 128
-            and att.linear_q.compute_dtype == "bfloat16"
-        ):
-            from jfold.mosaic_gpu import can_use_mgpu_local_window_attn, local_window_attention
-
-            q_h, k_h, v_h, g_h = (att._heads(x).astype(jnp.bfloat16) for x in (q, k, v, g))
-            bias_b = bias.astype(jnp.bfloat16)
-            if not pre_masked:
-                _, valid = self.windows.key_index(key_mask) if window_index is None else window_index
-                bias_b = jnp.where(valid[None, :, None, :], bias_b, jnp.bfloat16(-1e9))
-            if can_use_mgpu_local_window_attn(
-                q_h, k_h, v_h, g_h, bias_b, queries=self.windows.queries, keys=self.windows.keys
-            ):
-                out = local_window_attention(
-                    q_h,
-                    k_h,
-                    v_h,
-                    g_h,
-                    bias_b,
-                    queries=self.windows.queries,
-                    keys=self.windows.keys,
-                    bias_is_log2e=bias_is_log2e,
-                )
-                return att.linear_o(out.reshape(*out.shape[:-2], -1))
         index, valid = self.windows.key_index(key_mask) if window_index is None else window_index
         q_w = self.windows.query_blocks(att._heads(q))
         k_w = att._heads(k)[index]

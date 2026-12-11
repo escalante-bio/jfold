@@ -17,7 +17,6 @@ from jfold.nn import (
     Transition,
     scan_layers,
     softmax,
-    split_fused,
     split_key,
 )
 
@@ -33,36 +32,25 @@ class PairWeightedAveraging(eqx.Module):
     linear_g: Linear  # Cm -> heads * C
     linear_o: Linear  # heads * C -> Cm
     num_heads: int = eqx.field(static=True)
-    fused_vg: Linear | None = None
 
     def __call__(
         self, m: Float[Array, "S T Cm"], z: Float[Array, "T T Cz"], mask: Bool[Array, " T"]
     ) -> Float[Array, "S T Cm"]:
         m = self.norm_m(m)
         heads = lambda x: x.reshape(*x.shape[:-1], self.num_heads, -1)
-        if self.fused_vg is not None:
-            v_raw, g_raw = split_fused(self.fused_vg(m), self.linear_v, self.linear_g)
-            v = heads(v_raw)
-        else:
-            v = heads(self.linear_v(m))
-            g_raw = None
+        v = heads(self.linear_v(m))
         b = jnp.moveaxis(self.linear_b(self.norm_z(z)), -1, 0)  # [heads, T, T]
         w = softmax(jnp.where(mask[None, None, :], b, -1e9), axis=-1).astype(v.dtype)
         o = jnp.einsum("hij,sjhc->sihc", w, v, preferred_element_type=jnp.float32).astype(v.dtype)
-        g = self.linear_g(m) if g_raw is None else g_raw
-        o = o * heads(jax.nn.sigmoid(g))
+        o = o * heads(jax.nn.sigmoid(self.linear_g(m)))
         return self.linear_o(o.reshape(*o.shape[:-2], -1))
 
 
-def outer_product_sum(norm, linear_a, linear_b, m, msa_mask, *, fused_ab: Linear | None = None):
+def outer_product_sum(norm, linear_a, linear_b, m, msa_mask):
     """Return the flattened sum of `a_si ⊗ b_sj` over real MSA rows, and the row counts."""
     m = norm(m)
     mask = msa_mask[..., None].astype(m.dtype)
-    if fused_ab is not None:
-        a_raw, b_raw = split_fused(fused_ab(m), linear_a, linear_b)
-        a, b = a_raw * mask, b_raw * mask
-    else:
-        a, b = linear_a(m) * mask, linear_b(m) * mask
+    a, b = linear_a(m) * mask, linear_b(m) * mask
     outer = jnp.einsum("sic,sjd->ijcd", a, b, preferred_element_type=jnp.float32)
     # Count rows in float32: bfloat16 loses exact integer precision above 256.
     mask_f32 = msa_mask.astype(jnp.float32)
@@ -78,14 +66,11 @@ class OuterProductMean(eqx.Module):
     linear_a: Linear
     linear_b: Linear
     linear_out: Linear
-    fused_ab: Linear | None = None
 
     def __call__(
         self, m: Float[Array, "S T Cm"], msa_mask: Bool[Array, "S T"]
     ) -> Float[Array, "T T Cz"]:
-        outer, count = outer_product_sum(
-            self.norm, self.linear_a, self.linear_b, m, msa_mask, fused_ab=self.fused_ab
-        )
+        outer, count = outer_product_sum(self.norm, self.linear_a, self.linear_b, m, msa_mask)
         return self.linear_out(outer / jnp.maximum(count, 1)[..., None])
 
 
@@ -98,14 +83,11 @@ class ProjectedOuterProductMean(eqx.Module):
     linear_b: Linear
     linear_out: Linear
     eps: float = eqx.field(static=True, default=1e-3)
-    fused_ab: Linear | None = None
 
     def __call__(
         self, m: Float[Array, "S T Cm"], msa_mask: Bool[Array, "S T"]
     ) -> Float[Array, "T T Cz"]:
-        outer, count = outer_product_sum(
-            self.norm, self.linear_a, self.linear_b, m, msa_mask, fused_ab=self.fused_ab
-        )
+        outer, count = outer_product_sum(self.norm, self.linear_a, self.linear_b, m, msa_mask)
         return self.linear_out(outer) / (count + self.eps)[..., None]
 
 
@@ -202,6 +184,7 @@ class MSAModule(AbstractMSAModule):
     max_rows: int | None = eqx.field(static=True, default=DEFAULT_MAX_ROWS)
     keep_query: bool = eqx.field(static=True, default=True)
     min_rows: int | None = eqx.field(static=True, default=None)
+    unroll: int = eqx.field(static=True, default=1)
 
     def draw_rows(
         self, msa_mask: Bool[Array, "S T"], key: PRNGKeyArray | None
@@ -244,9 +227,7 @@ class MSAModule(AbstractMSAModule):
             return layer(*carry, msa_mask, mask, key=k)
 
         if self.layers is not None:
-            num_layers = self.layers.pair.tri_mul_out.linear_p.weight.shape[0]
-            unroll = min(num_layers, 4) if self.layers.pair.tri_mul_out.mosaic_gpu else 1
-            m, z = scan_layers(step, (m, z), self.layers, key=k_layers, unroll=unroll)
+            m, z = scan_layers(step, (m, z), self.layers, key=k_layers, unroll=self.unroll)
         if self.last is not None:
             m, z = self.last(m, z, msa_mask, mask, key=k_last)
         return m, z

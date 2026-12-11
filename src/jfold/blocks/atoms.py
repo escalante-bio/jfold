@@ -7,7 +7,7 @@ import jax.numpy as jnp
 from equinox.nn import Identity
 from jaxtyping import Array, Bool, Float, Int
 
-from jfold.blocks.diffusion import DiffusionTransformer, LayerModulations, PreparedLayer
+from jfold.blocks.diffusion import DiffusionTransformer, LayerModulations
 from jfold.blocks.windows import Windows
 from jfold.nn import LayerNorm, Linear, ReluMLP
 
@@ -127,17 +127,16 @@ class AtomAttentionEncoder(eqx.Module):
         self,
         q: Float[Array, "N Ca"],
         c: Float[Array, "N Ca"],
-        biases: Float[Array, "layers heads NW queries keys"],
+        biases: Float[Array, "layers heads NW queries keys"] | tuple[Array, ...],
         atom_to_token: Int[Array, " N"],
         mask: Bool[Array, " N"],
         num_tokens: int,
         r: Float[Array, "N 3"] | None = None,
         *,
-        modulations: LayerModulations | None = None,
+        modulations: LayerModulations | tuple[LayerModulations, ...] | None = None,
         window_index: tuple[Int[Array, "NW keys"], Bool[Array, "NW keys"]] | None = None,
         pre_masked: bool = False,
         bias_is_log2e: bool = False,
-        prepared_layers: tuple[PreparedLayer, ...] | None = None,
     ) -> tuple[Float[Array, "T Ct"], Float[Array, "N Ca"]]:
         """Return the per-token aggregates and the atom queries for the decoder."""
         if self.linear_r is not None:
@@ -151,7 +150,6 @@ class AtomAttentionEncoder(eqx.Module):
             window_index=window_index,
             pre_masked=pre_masked,
             bias_is_log2e=bias_is_log2e,
-            prepared_layers=prepared_layers,
         )
         a = jax.nn.relu(self.linear_token(q))
         return mean_atoms_to_tokens(a, atom_to_token, mask, num_tokens), q
@@ -171,15 +169,14 @@ class AtomAttentionDecoder(eqx.Module):
         a: Float[Array, "T Ct"],
         q: Float[Array, "N Ca"],
         c: Float[Array, "N Ca"],
-        biases: Float[Array, "layers heads NW queries keys"],
+        biases: Float[Array, "layers heads NW queries keys"] | tuple[Array, ...],
         atom_to_token: Int[Array, " N"],
         mask: Bool[Array, " N"],
         *,
-        modulations: LayerModulations | None = None,
+        modulations: LayerModulations | tuple[LayerModulations, ...] | None = None,
         window_index: tuple[Int[Array, "NW keys"], Bool[Array, "NW keys"]] | None = None,
         pre_masked: bool = False,
         bias_is_log2e: bool = False,
-        prepared_layers: tuple[PreparedLayer, ...] | None = None,
     ) -> Float[Array, "N 3"]:
         q = q + self.linear_a(a)[atom_to_token]
         q = self.transformer(
@@ -191,6 +188,5 @@ class AtomAttentionDecoder(eqx.Module):
             window_index=window_index,
             pre_masked=pre_masked,
             bias_is_log2e=bias_is_log2e,
-            prepared_layers=prepared_layers,
         )
         return self.linear_out(self.norm_out(q))

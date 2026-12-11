@@ -166,7 +166,7 @@ class ConfidenceModule(AbstractConfidenceModule[Features]):
             z = z + pair_features
         z = z + self.singles_to_pair(s_inputs)
         z = z + self.distances(pairwise_distances(rep_coords))
-        stack_dtype = self.stack.layers.transition_z.linear_a.compute_dtype
+        stack_dtype = self.stack.layers.transition_z.linear_out.compute_dtype
         if stack_dtype is not None:
             dt = jnp.dtype(stack_dtype)
             s, z = self.stack(s.astype(dt), z.astype(dt), mask, key=key)

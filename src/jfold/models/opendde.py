@@ -157,6 +157,7 @@ class StructuralDiffusion(AbstractDiffusionModule[Features]):
     expander: StructuralTokenExpander
     diffusion: DiffusionModule
     refiner: PairformerStack | None = None
+    pad_refiner: bool = eqx.field(static=True, default=False)
 
     def structural_trunk(
         self, features: Features, inputs: TrunkInputs, state: TrunkState
@@ -171,7 +172,7 @@ class StructuralDiffusion(AbstractDiffusionModule[Features]):
             # The context is built without a key, so a refiner with dropout enabled raises
             # an error instead of reusing one dropout mask every time.
             m_len = s.shape[0]
-            pad = -m_len % 64 if (self.refiner.layers.tri_mul_out.mosaic_gpu and m_len >= 64) else 0
+            pad = -m_len % 64 if (self.pad_refiner and m_len >= 64) else 0
             if pad:
                 s_p, z_p = self.refiner(
                     jnp.pad(s, [(0, pad), (0, 0)]),
@@ -265,12 +266,10 @@ def autocast[M: eqx.Module](
     model: M,
     dtype: str | None = "bfloat16",
     *,
-    flash: bool | None = None,
-    cast_weights: bool | None = None,
+    flash: bool = False,
+    cast_weights: bool = False,
     diffusion: bool = False,
     confidence: bool = False,
-    mosaic_gpu: bool = False,
-    fp8: bool = False,
 ) -> M:
     """Alias for `jfold.model.autocast` on an OpenDDE model: computes linear layers of the
     trunk and the structural token expander and refiner in `dtype`, keeping the input
@@ -283,6 +282,4 @@ def autocast[M: eqx.Module](
         cast_weights=cast_weights,
         diffusion=diffusion,
         confidence=confidence,
-        mosaic_gpu=mosaic_gpu,
-        fp8=fp8,
     )

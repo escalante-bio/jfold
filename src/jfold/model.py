@@ -1,7 +1,6 @@
 """The `StructureModel` that every jfold model is built as, and the AF3 recycling trunk."""
 
 import dataclasses
-import math
 
 import equinox as eqx
 import jax
@@ -9,24 +8,12 @@ import jax.numpy as jnp
 from jaxtyping import Array, Float, PRNGKeyArray
 
 from jfold.blocks.confidence import PairHead
-from jfold.blocks.diffusion import DiffusionTransformer
-from jfold.blocks.msa import (
-    AbstractMSAModule,
-    OuterProductMean,
-    PairWeightedAveraging,
-    ProjectedOuterProductMean,
-)
-from jfold.blocks.pairformer import (
-    AbstractPairformer,
-    TriangleAttention,
-    with_flash_triangle_attention,
-)
+from jfold.blocks.msa import AbstractMSAModule
+from jfold.blocks.pairformer import AbstractPairformer, with_flash_triangle_attention
 from jfold.blocks.templates import TemplateEmbedder
 from jfold.nn import (
-    FP8Weight,
     LayerNorm,
     Linear,
-    fuse_linears,
     keep_dtypes,
     split_key,
     to_float32,
@@ -188,100 +175,14 @@ def _with_flash[M](module: M, flash: bool) -> M:
     )
 
 
-def _precompute_node(node: eqx.Module, mosaic_gpu: bool, *, fp8: bool = False) -> eqx.Module:
-    """Apply (or clear) static inference-time weight fusions, norm foldings, and optional
-    Hopper FP8 weight quantization once during model transformation."""
-    if isinstance(node, TriangleAttention):
-        att = node.attention
-        if (
-            mosaic_gpu
-            and node.flash
-            and att.linear_g is not None
-            and att.linear_q.compute_dtype == "bfloat16"
-        ):
-            qkvg = fuse_linears(att.linear_q, att.linear_k, att.linear_v, att.linear_g)
-            log2e = math.log2(math.e)
-            lb = node.linear_bias
-            bias_log2e = dataclasses.replace(
-                lb,
-                weight=(lb.weight.astype(jnp.float32) * log2e).astype(lb.weight.dtype),
-                bias=None
-                if lb.bias is None
-                else (lb.bias.astype(jnp.float32) * log2e).astype(lb.bias.dtype),
-            )
-            fp8_qkvg = FP8Weight.from_linear(qkvg) if fp8 else None
-            return dataclasses.replace(
-                node, fused_qkvg=qkvg, bias_log2e=bias_log2e, fp8_qkvg=fp8_qkvg
-            )
-        return dataclasses.replace(node, fused_qkvg=None, bias_log2e=None, fp8_qkvg=None)
-    if isinstance(node, PairWeightedAveraging):
-        return dataclasses.replace(
-            node,
-            fused_vg=fuse_linears(node.linear_v, node.linear_g) if mosaic_gpu else None,
-        )
-    if isinstance(node, (OuterProductMean, ProjectedOuterProductMean)):
-        return dataclasses.replace(
-            node,
-            fused_ab=fuse_linears(node.linear_a, node.linear_b) if mosaic_gpu else None,
-        )
-    if isinstance(node, DiffusionTransformer):
-        if mosaic_gpu:
-            return node.with_precomputed()
-        return dataclasses.replace(
-            node,
-            folded_modulations=None,
-            fused_qkvg=None,
-            fused_qg=None,
-            fused_kv=None,
-            fused_ab=None,
-        )
-    if hasattr(node, "_precompute_inference"):
-        try:
-            return node._precompute_inference(mosaic_gpu, fp8=fp8)
-        except TypeError:
-            return node._precompute_inference(mosaic_gpu)
-    return node
-
-
-def _with_mosaic_gpu[M](module: M, mosaic_gpu: bool, *, fp8: bool = False) -> M:
-    """Recursively set `mosaic_gpu` on every module with a `mosaic_gpu` field (`LayerNorm`,
-    `Transition`, `SwiGLU`, `TriangleMultiplication`, `TriangleAttention`,
-    `DiffusionTransformer`) and apply static inference-time weight fusions/foldings."""
-
-    def recurse(node):
-        if isinstance(node, eqx.Module):
-            changes = {}
-            for f in dataclasses.fields(node):
-                if f.name == "mosaic_gpu":
-                    changes["mosaic_gpu"] = mosaic_gpu
-                else:
-                    val = getattr(node, f.name)
-                    new_val = recurse(val)
-                    if new_val is not val:
-                        changes[f.name] = new_val
-            out = dataclasses.replace(node, **changes) if changes else node
-            return _precompute_node(out, mosaic_gpu, fp8=fp8)
-        if isinstance(node, tuple):
-            return tuple(recurse(x) for x in node)
-        if isinstance(node, list):
-            return [recurse(x) for x in node]
-        if isinstance(node, dict):
-            return {k: recurse(v) for k, v in node.items()}
-        return node
-
-    return recurse(module)
-
-
 def autocast[M: eqx.Module](
     model: M,
     dtype: str | None = "bfloat16",
     *,
-    flash: bool | None = None,
-    cast_weights: bool | None = None,
+    flash: bool = False,
+    cast_weights: bool = False,
     diffusion: bool = False,
     confidence: bool = False,
-    mosaic_gpu: bool = False,
-    fp8: bool = False,
 ) -> M:
     """Return `model` with its trunk (and any trunk-precision diffusion pre-refiner, such as
     OpenDDE's) computing linear layers in `dtype`, keeping the input embedder and distogram
@@ -292,27 +193,11 @@ def autocast[M: eqx.Module](
     With `flash`, triangle attention, `Attention` (including the diffusion transformer) and
     ESMC attention run with cuDNN's flash attention in bfloat16 (and `LocalAttention` runs in
     bfloat16). With `cast_weights`, linear weights in those parts are also stored in `dtype`
-    to halve their device memory. With `mosaic_gpu`, gated projections, triangle attention,
-    and diffusion attention use fused Hopper (SM90) Pallas Mosaic GPU kernels with automatic
-    pure-JAX fallback on other devices or unaligned shapes. With `fp8` (implies `mosaic_gpu`),
-    trunk `TriangleMultiplication`, `TriangleAttention` QKVG, and `Transition` up-projections
-    use row-wise × channel-wise `float8_e4m3fn`.
-
-    When `mosaic_gpu` or `fp8` is enabled, `flash` and `cast_weights` default to True unless
-    explicitly set to False."""
-    if fp8:
-        mosaic_gpu = True
-    if flash is None:
-        flash = mosaic_gpu
-    if cast_weights is None:
-        cast_weights = mosaic_gpu
-    cast = lambda p, use_fp8=False: _with_mosaic_gpu(
-        _with_flash(with_compute_dtype(p, dtype, cast_weights=cast_weights), flash),
-        mosaic_gpu,
-        fp8=use_fp8,
-    )
+    to halve their device memory. For fused inference-only modules and Hopper (SM90) BF16/FP8
+    kernels, use `jfold.for_inference`."""
+    cast = lambda p: _with_flash(with_compute_dtype(p, dtype, cast_weights=cast_weights), flash)
     if not isinstance(model, StructureModel):
-        return cast(model, fp8)
+        return cast(model)
     conf = (
         model.confidence._autocast(cast)
         if confidence and model.confidence is not None
@@ -321,7 +206,7 @@ def autocast[M: eqx.Module](
     return dataclasses.replace(
         model,
         trunk_init=cast(model.trunk_init),
-        trunk=cast(model.trunk, fp8),
+        trunk=cast(model.trunk),
         diffusion=None
         if model.diffusion is None
         else model.diffusion._autocast(cast, diffusion=diffusion),
