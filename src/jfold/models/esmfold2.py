@@ -547,8 +547,10 @@ def _flash_attend(
     if padding:
         # Padded rows attend only to themselves so softmax never sees an all-False row.
         mask = mask.at[num:, num:].set(jnp.eye(padding, dtype=bool))
+    # Broadcast mask across heads so JAX's cuDNN attention batcher handles vmap + grad.
+    mask = jnp.broadcast_to(mask[None, None], (1, q.shape[1], *mask.shape))
     out = jax.nn.dot_product_attention(
-        bf16(q), bf16(k), bf16(v), mask=mask[None, None], implementation="cudnn"
+        bf16(q), bf16(k), bf16(v), mask=mask, implementation="cudnn"
     )
     return out[0, :num]
 

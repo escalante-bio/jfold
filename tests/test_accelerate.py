@@ -302,3 +302,39 @@ def test_accelerate_mosaic_gpu_bf16_and_fp8_modules():
         )
     )(s, z)
     assert_finite((gs, gz))
+
+    # 5. Accelerated ESMC (flash=True + FusedTransition) under vmap + grad (batched design).
+    from jfold.models.esmfold2 import ESMC, ESMCLayer
+
+    def make_esmc_layer(key):
+        ks = jax.random.split(key, 7)
+        return ESMCLayer(
+            norm=_ln(64),
+            linear_q=_lin(ks[0], 64, 64),
+            linear_k=_lin(ks[1], 64, 64),
+            linear_v=_lin(ks[2], 64, 64),
+            norm_q=_ln(64),
+            norm_k=_ln(64),
+            linear_o=_lin(ks[3], 64, 64),
+            transition=Transition(_ln(64), _lin(ks[4], 64, 128), _lin(ks[5], 64, 128), _lin(ks[6], 128, 64)),
+            num_heads=4,
+            residual_scale=1.0,
+        )
+
+    esmc = ESMC(
+        embed=_lin(k[0], 64, 64),
+        layers=stack([make_esmc_layer(k[1]), make_esmc_layer(k[2])]),
+        norm=_ln(64),
+    )
+    esmc_acc = jfold.accelerate(esmc, precision="bf16")
+    assert esmc_acc.flash is True
+    assert isinstance(esmc_acc.layers.transition, FusedTransition)
+    toks = jax.nn.softmax(jax.random.normal(k[3], (4, 72, 64)), axis=-1)
+    seq_id = jnp.zeros((72,), jnp.int32)
+    tok_mask = jnp.ones((72,), bool)
+    g_esmc = eqx.filter_jit(
+        jax.vmap(
+            jax.grad(lambda t: esmc_acc(t, seq_id, tok_mask).astype(jnp.float32).sum())
+        )
+    )(toks)
+    assert_finite(g_esmc)
